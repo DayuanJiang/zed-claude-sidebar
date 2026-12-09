@@ -1409,6 +1409,7 @@ mod tests {
         cx.update(|cx| {
             settings::init(cx);
             // Auto update is off by default in this fork.
+            use gpui::BorrowAppContext as _;
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store
                     .set_user_settings(r#"{ "auto_update": true }"#, cx)
