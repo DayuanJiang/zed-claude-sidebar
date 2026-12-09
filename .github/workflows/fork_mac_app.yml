@@ -3,10 +3,14 @@ name: fork_mac_app
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label, such as macos-latest or macos-15
+        default: macos-latest
 
 jobs:
   bundle_mac_aarch64:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 340
     env:
       # Builds faster than the release profile's thin LTO with one codegen unit.
