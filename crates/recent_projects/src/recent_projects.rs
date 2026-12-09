@@ -6,7 +6,9 @@ pub mod sidebar_recent_projects;
 mod ssh_config;
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -19,7 +21,10 @@ mod wsl_picker;
 
 use remote::{RemoteConnectionOptions, same_remote_connection_identity};
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
-pub use remote_connections::{navigate_to_positions, open_remote_project};
+pub use remote_connections::{
+    is_being_reopened, is_connecting_stand_in, navigate_to_positions, open_remote_project,
+    reopen_remote_project_behind,
+};
 
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
@@ -1174,32 +1179,83 @@ impl PickerDelegate for RecentProjectsDelegate {
                         } else {
                             let path_list = key.path_list().clone();
                             let host = key.host();
-                            if let Some(task) = handle
+                            handle
                                 .update(cx, |multi_workspace, window, cx| {
                                     let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
+                                    // The prompt this open shows, if it shows one: a
+                                    // connection that already runs shows none.
+                                    let shown_modal =
+                                        Rc::new(RefCell::new(None::<WeakEntity<RemoteConnectionModal>>));
+                                    let task = multi_workspace.find_or_create_workspace(
                                         path_list,
                                         host,
                                         Some(key.clone()),
-                                        move |options, window, cx| {
-                                            connect_with_modal(
-                                                &modal_workspace,
-                                                options,
-                                                window,
-                                                cx,
-                                            )
+                                        {
+                                            let shown_modal = shown_modal.clone();
+                                            move |options, window, cx| {
+                                                let active_modal = |cx: &App| {
+                                                    modal_workspace
+                                                        .read(cx)
+                                                        .active_modal::<RemoteConnectionModal>(cx)
+                                                };
+                                                let before = active_modal(cx);
+                                                let task = connect_with_modal(
+                                                    &modal_workspace,
+                                                    options,
+                                                    window,
+                                                    cx,
+                                                );
+                                                *shown_modal.borrow_mut() = active_modal(cx)
+                                                    .filter(|modal| Some(modal) != before.as_ref())
+                                                    .map(|modal| modal.downgrade());
+                                                task
+                                            }
                                         },
                                         None,
                                         OpenMode::Activate,
                                         None,
                                         window,
                                         cx,
-                                    )
+                                    );
+                                    // The connection prompt goes once the
+                                    // project opened or failed to; it stayed
+                                    // over the project you left. Only its
+                                    // own: another open's prompt may show by
+                                    // then.
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            let result = task.await;
+                                            let modal = shown_modal
+                                                .borrow_mut()
+                                                .take()
+                                                .and_then(|modal| modal.upgrade());
+                                            if let Some(modal) = modal {
+                                                modal.update(cx, |modal, cx| modal.finished(cx));
+                                            }
+                                            // A failed open shows, such as Zed
+                                            // still connecting in this window;
+                                            // a cancel you made doesn't.
+                                            if let Err(error) = &result {
+                                                let detail = format!("{error:#}");
+                                                if !detail.contains("Remote connection was cancelled") {
+                                                    cx.update(|window, cx| {
+                                                        window.prompt(
+                                                            gpui::PromptLevel::Critical,
+                                                            "Failed to open the project",
+                                                            Some(&detail),
+                                                            &["OK"],
+                                                            cx,
+                                                        )
+                                                    })?
+                                                    .await
+                                                    .ok();
+                                                }
+                                            }
+                                            result
+                                        })
+                                        .detach_and_log_err(cx);
                                 })
-                                .log_err()
-                            {
-                                task.detach_and_log_err(cx);
-                            }
+                                .log_err();
                         }
                     });
                 }
@@ -3089,6 +3145,8 @@ mod tests {
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
+            // Tests running at once would share one database otherwise.
+            cx.set_global(db::AppDatabase::test_new());
             let state = AppState::test(cx);
             crate::init(cx);
             editor::init(cx);

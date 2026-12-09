@@ -1,5 +1,5 @@
 use db::kvp::KeyValueStore;
-use gpui::{App, AppContext as _, Context, Subscription, Task, WindowId};
+use gpui::{AnyWindowHandle, App, AppContext as _, Context, Subscription, Task, WindowId};
 use util::ResultExt;
 
 pub struct Session {
@@ -62,6 +62,8 @@ impl Session {
 
 pub struct AppSession {
     session: Session,
+    /// The windows' order from before Zed quit, see `keep_window_stack`.
+    window_stack_at_quit: Option<Vec<u64>>,
     _serialization_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -72,13 +74,14 @@ impl AppSession {
 
         let _serialization_task = if cfg!(not(any(test, feature = "test-support"))) {
             let db = KeyValueStore::global(cx);
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |this, cx| {
                 // Disabled in tests: the infinite loop bypasses "parking forbidden" checks,
                 // causing tests to hang instead of panicking.
                 {
                     let mut current_window_stack = Vec::new();
                     loop {
-                        if let Some(windows) = cx.update(|cx| window_stack(cx))
+                        if let Ok(Some(windows)) =
+                            this.read_with(cx, |this, cx| this.window_stack(cx))
                             && !windows.is_empty()
                             && windows != current_window_stack
                         {
@@ -98,13 +101,41 @@ impl AppSession {
 
         Self {
             session,
+            window_stack_at_quit: None,
             _subscriptions,
             _serialization_task,
         }
     }
 
     fn app_will_quit(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        if let Some(window_stack) = window_stack(cx)
+        self.store_window_stack(cx)
+    }
+
+    /// Zed brings each window to the front in turn while it prepares them to
+    /// quit; the order they had before is the one saved from then on, so that
+    /// the window that was in front is in front again next time.
+    pub fn keep_window_stack(
+        &mut self,
+        windows: &[AnyWindowHandle],
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        self.window_stack_at_quit = Some(
+            windows
+                .iter()
+                .map(|window| window.window_id().as_u64())
+                .collect(),
+        );
+        self.store_window_stack(cx)
+    }
+
+    fn window_stack(&self, cx: &App) -> Option<Vec<u64>> {
+        self.window_stack_at_quit
+            .clone()
+            .or_else(|| window_stack(cx))
+    }
+
+    fn store_window_stack(&self, cx: &mut Context<Self>) -> Task<()> {
+        if let Some(window_stack) = self.window_stack(cx)
             && !window_stack.is_empty()
         {
             let db = KeyValueStore::global(cx);

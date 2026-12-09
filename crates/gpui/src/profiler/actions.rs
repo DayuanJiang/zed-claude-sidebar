@@ -110,7 +110,7 @@ impl ActionStatistics {
                 && let Some(to_replace) = self
                     .longest_runtimes
                     .iter_mut()
-                    .min_by_key(|action| runtime >= action.runtime())
+                    .min_by_key(|action| action.runtime())
             {
                 *to_replace = timing;
             } else {
@@ -119,12 +119,17 @@ impl ActionStatistics {
                     .expect("just checked it is not full");
             };
 
-            self.runtime_to_beat = self
-                .longest_runtimes
-                .iter()
-                .map(|action| action.runtime())
-                .min()
-                .expect("never empty");
+            // A list with room takes every action over the floor: the
+            // first action of a second set the length the next ones had to
+            // reach, with four places free (2026-11-19).
+            if self.longest_runtimes.is_full() {
+                self.runtime_to_beat = self
+                    .longest_runtimes
+                    .iter()
+                    .map(|action| action.runtime())
+                    .min()
+                    .expect("never empty");
+            }
         }
     }
     #[cfg(not(feature = "profiler"))]
@@ -210,4 +215,48 @@ pub fn take_action_stats() -> ActionStatistics {
 #[cfg(not(feature = "profiler"))]
 pub fn take_action_stats() -> ActionStatistics {
     ActionStatistics::default()
+}
+
+#[cfg(all(test, feature = "profiler"))]
+mod tests {
+    use super::*;
+
+    fn run(stats: &mut ActionStatistics, milliseconds: u64) {
+        let started = Instant::now() - Duration::from_millis(milliseconds);
+        stats.update_running_action("test::Action", started);
+        stats.save_action_timing();
+    }
+
+    /// To the tenth of a second: an action here ran a moment longer than
+    /// the time it was given.
+    fn kept(stats: &ActionStatistics) -> Vec<u128> {
+        stats
+            .longest_runtimes(false)
+            .map(|action| action.runtime().as_millis() / 100 * 100)
+            .sorted()
+            .rev()
+            .collect()
+    }
+
+    // Until 2026-11-19 a full list gave a shorter action the place of the
+    // first longer one.
+    #[test]
+    fn a_full_list_gives_up_its_shortest_action() {
+        let mut stats = ActionStatistics::new();
+        for milliseconds in [200, 400, 600, 800, 1000, 500, 100] {
+            run(&mut stats, milliseconds);
+        }
+        assert_eq!(kept(&stats), [1000, 800, 600, 500, 400]);
+    }
+
+    // Until 2026-11-19 the first action of a second set the length the
+    // next ones had to reach, with four places free.
+    #[test]
+    fn a_list_with_room_takes_a_shorter_action() {
+        let mut stats = ActionStatistics::new();
+        for milliseconds in [900, 200] {
+            run(&mut stats, milliseconds);
+        }
+        assert_eq!(kept(&stats), [900, 200]);
+    }
 }

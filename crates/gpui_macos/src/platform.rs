@@ -54,7 +54,7 @@ use parking_lot::Mutex;
 use ptr::null_mut;
 use semver::Version;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
@@ -189,6 +189,8 @@ pub(crate) struct MacPlatformState {
     on_thermal_state_change: Option<Box<dyn FnMut()>>,
     on_system_sleep: Option<Box<dyn FnMut()>>,
     on_system_wake: Option<Box<dyn FnMut()>>,
+    /// Set once the network monitor started, see `start_network_monitor`.
+    on_network_change: Option<NetworkChangeCallback>,
     system_power_observers_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
@@ -247,6 +249,7 @@ impl MacPlatform {
             on_thermal_state_change: None,
             on_system_sleep: None,
             on_system_wake: None,
+            on_network_change: None,
             system_power_observers_registered: false,
             menus: None,
             keyboard_mapper,
@@ -1016,6 +1019,17 @@ impl Platform for MacPlatform {
         self.ensure_system_power_observers();
     }
 
+    fn on_network_change(&self, callback: Box<dyn FnMut()>) {
+        let mut state = self.0.lock();
+        if let Some(slot) = &state.on_network_change {
+            slot.replace(Some(callback));
+        } else {
+            let slot = Rc::new(RefCell::new(Some(callback)));
+            start_network_monitor(slot.clone());
+            state.on_network_change = Some(slot);
+        }
+    }
+
     fn thermal_state(&self) -> ThermalState {
         unsafe {
             let process_info: id = msg_send![class!(NSProcessInfo), processInfo];
@@ -1482,6 +1496,54 @@ extern "C" fn on_system_wake(this: &mut Object, _: Sel, _: id) {
             callback();
             platform.0.lock().on_system_wake.get_or_insert(callback);
         }
+    }
+}
+
+type NetworkChangeCallback = Rc<RefCell<Option<Box<dyn FnMut()>>>>;
+
+#[link(name = "Network", kind = "framework")]
+unsafe extern "C" {
+    fn nw_path_monitor_create() -> *mut c_void;
+    fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *const c_void);
+    fn nw_path_monitor_set_update_handler(
+        monitor: *mut c_void,
+        update_handler: &block2::Block<dyn Fn(*mut c_void)>,
+    );
+    fn nw_path_monitor_start(monitor: *mut c_void);
+    fn nw_path_get_status(path: *mut c_void) -> std::ffi::c_int;
+}
+
+const NW_PATH_STATUS_SATISFIED: std::ffi::c_int = 1;
+
+/// Calls the callback on the main thread each time the network changed and
+/// is usable. `NWPathMonitor` also reports the network once as it starts,
+/// which is no change, so that report is skipped. The monitor is never
+/// released: it watches for the life of the process.
+fn start_network_monitor(callback: NetworkChangeCallback) {
+    let first = Cell::new(true);
+    let handler = RcBlock::new(move |path: *mut c_void| {
+        // SAFETY: the monitor hands its handler a valid path.
+        let usable = unsafe { nw_path_get_status(path) } == NW_PATH_STATUS_SATISFIED;
+        log::info!("the network changed, usable: {usable}");
+        if first.replace(false) || !usable {
+            return;
+        }
+        let taken = callback.borrow_mut().take();
+        if let Some(mut taken) = taken {
+            taken();
+            callback.borrow_mut().get_or_insert(taken);
+        }
+    });
+    // SAFETY: the monitor comes from `nw_path_monitor_create`, the main queue
+    // is valid forever, and the monitor keeps its own copy of the handler.
+    unsafe {
+        let monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(
+            monitor,
+            DispatchQueue::main() as *const DispatchQueue as *const c_void,
+        );
+        nw_path_monitor_set_update_handler(monitor, &handler);
+        nw_path_monitor_start(monitor);
     }
 }
 

@@ -82,6 +82,7 @@ languages = { workspace = true, features = ["load-grammars"] }
 node_runtime.workspace = true
 clock = { workspace = true, features = ["test-support"] }
 cloud_llm_client = { workspace = true, features = ["test-support"] }
+copilot = { workspace = true, features = ["test-support"] }
 ctor.workspace = true
 indoc.workspace = true
 language = { workspace = true, features = ["test-support"] }

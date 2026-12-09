@@ -209,6 +209,8 @@ pub struct MessageEditor {
     thread_store: Option<Entity<ThreadStore>>,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
+    /// Pastes of images or files whose mentions are still being made.
+    pastes_in_flight: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +461,63 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(
+            workspace,
+            project,
+            thread_store,
+            session_capabilities,
+            agent_id,
+            placeholder,
+            mode,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    /// Like [`Self::new`], with an editor that belongs to `project`, which a
+    /// full editor needs for edit predictions such as Copilot.
+    pub fn new_with_edit_predictions(
+        workspace: WeakEntity<Workspace>,
+        project: WeakEntity<Project>,
+        session_capabilities: SharedSessionCapabilities,
+        agent_id: AgentId,
+        placeholder: &str,
+        mode: EditorMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            workspace,
+            project,
+            None,
+            session_capabilities,
+            agent_id,
+            placeholder,
+            mode,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    fn build(
+        workspace: WeakEntity<Workspace>,
+        project: WeakEntity<Project>,
+        thread_store: Option<Entity<ThreadStore>>,
+        session_capabilities: SharedSessionCapabilities,
+        agent_id: AgentId,
+        placeholder: &str,
+        mode: EditorMode,
+        edit_predictions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor_project = if edit_predictions {
+            project.upgrade()
+        } else {
+            None
+        };
         let language_registry = project
             .upgrade()
             .map(|project| project.read(cx).languages().clone());
@@ -473,7 +532,11 @@ impl MessageEditor {
             });
             let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
 
-            let mut editor = Editor::new(mode, buffer, None, window, cx);
+            let mut editor = Editor::new(mode, buffer, editor_project, window, cx);
+            if edit_predictions {
+                // The project is there for edit predictions only.
+                editor.disable_lsp_data();
+            }
             editor.set_placeholder_text(placeholder, window, cx);
             editor.set_show_indent_guides(false, cx);
             editor.set_show_completions_on_input(Some(true));
@@ -611,7 +674,12 @@ impl MessageEditor {
             thread_store,
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
+            pastes_in_flight: 0,
         }
+    }
+
+    pub fn is_pasting(&self) -> bool {
+        self.pastes_in_flight > 0
     }
 
     pub fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
@@ -726,8 +794,63 @@ impl MessageEditor {
             .detach();
     }
 
-    pub(crate) fn editor(&self) -> &Entity<Editor> {
+    pub fn editor(&self) -> &Entity<Editor> {
         &self.editor
+    }
+
+    /// The images in the message, in the order they appear in it, with the
+    /// crease that shows each one.
+    pub fn images(&self, cx: &App) -> Vec<(CreaseId, SharedString, MentionImage)> {
+        let editor = self.editor.read(cx);
+        let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+        let mention_set = self.mention_set.read(cx);
+        let mut images = editor
+            .display_map
+            .read(cx)
+            .crease_snapshot()
+            .creases()
+            .filter_map(|(crease_id, crease)| {
+                let (uri, mention) = mention_set.resolved_mention_for_crease(&crease_id)?;
+                let Some(Mention::Image(image)) = mention else {
+                    return None;
+                };
+                let start = crease.range().start.to_offset(&buffer_snapshot);
+                Some((start, crease_id, SharedString::from(uri.name()), image))
+            })
+            .collect::<Vec<_>>();
+        images.sort_by_key(|(start, ..)| *start);
+        images
+            .into_iter()
+            .map(|(_, crease_id, name, image)| (crease_id, name, image))
+            .collect()
+    }
+
+    /// Removes a mention and its text from the message.
+    pub fn remove_mention(
+        &mut self,
+        crease_id: CreaseId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+            let range = editor
+                .display_map
+                .read(cx)
+                .crease_snapshot()
+                .creases()
+                .find(|(id, _)| *id == crease_id)
+                .map(|(_, crease)| crease.range().to_offset(&buffer_snapshot));
+            editor.remove_creases([crease_id], cx);
+            if let Some(range) = range {
+                editor.transact(window, cx, |editor, _window, cx| {
+                    editor.edit([(range, "")], cx);
+                });
+            }
+        });
+        self.mention_set
+            .update(cx, |mention_set, cx| mention_set.remove_mention(&crease_id, cx));
+        cx.notify();
     }
 
     pub fn is_empty(&self, cx: &App) -> bool {
@@ -908,6 +1031,33 @@ impl MessageEditor {
 
     /// Snapshots the editor's current draft into a list of `ContentBlock`s
     /// without awaiting any pending mention resolution.
+    /// The message as it is now, when every mention in it has loaded; what
+    /// `draft_contents` gives later, without waiting for keys typed meanwhile.
+    pub fn draft_contents_now(&self, cx: &App) -> Option<Vec<acp::ContentBlock>> {
+        (!self.is_pasting() && self.mention_set.read(cx).all_resolved())
+            .then(|| self.draft_content_blocks_snapshot(cx))
+    }
+
+    /// As `draft_contents_now`, but a mention whose content `needs_content`
+    /// says isn't needed doesn't have to load; it reads as a link then.
+    pub fn draft_contents_now_without(
+        &self,
+        needs_content: impl Fn(&MentionUri) -> bool,
+        cx: &App,
+    ) -> Option<Vec<acp::ContentBlock>> {
+        if self.is_pasting() {
+            return None;
+        }
+        let mention_set = self.mention_set.read(cx);
+        let loaded = mention_set.creases().iter().all(|crease| {
+            match mention_set.resolved_mention_for_crease(crease) {
+                Some((uri, None)) => !needs_content(&uri),
+                _ => true,
+            }
+        });
+        loaded.then(|| self.draft_content_blocks_snapshot(cx))
+    }
+
     pub fn draft_content_blocks_snapshot(&self, cx: &App) -> Vec<acp::ContentBlock> {
         let editor = self.editor.read(cx);
         let crease_snapshot = editor.display_map.read(cx).crease_snapshot();
@@ -1374,6 +1524,8 @@ impl MessageEditor {
         let mention_set = self.mention_set.clone();
         let workspace = self.workspace.clone();
         let entries = clipboard.clone().into_entries().collect::<Vec<_>>();
+        let this = cx.weak_entity();
+        self.pastes_in_flight += 1;
 
         window
             .spawn(cx, async move |mut cx| {
@@ -1395,6 +1547,7 @@ impl MessageEditor {
                     &mut cx,
                 )
                 .await;
+                this.update(cx, |this, _| this.pastes_in_flight -= 1)?;
                 Ok::<(), anyhow::Error>(())
             })
             .detach_and_log_err(cx);
@@ -2036,6 +2189,7 @@ impl Render for MessageEditor {
                         text: text_style,
                         syntax: cx.theme().syntax().clone(),
                         inlay_hints_style: editor::make_inlay_hints_style(cx),
+                        edit_prediction_styles: editor::make_suggestion_styles(cx),
                         ..Default::default()
                     },
                 )

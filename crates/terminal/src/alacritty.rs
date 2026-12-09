@@ -24,7 +24,7 @@ use alacritty_terminal::{
     tty,
     vi_mode::{ViModeCursor, ViMotion as AlacViMotion},
     vte::ansi::{
-        ClearMode, CursorShape as AlacCursorShape, CursorStyle as AlacCursorStyle,
+        ClearMode, CursorShape as AlacCursorShape, CursorStyle as AlacCursorStyle, LineClearMode,
         NamedPrivateMode, PrivateMode,
     },
 };
@@ -177,12 +177,22 @@ pub(super) fn pty_options(
     }
 }
 
+/// Opens the PTY at `bounds`, or with no size (0 by 0) without them.
 pub(super) fn open_pty(
     options: &tty::Options,
-    bounds: TerminalBounds,
+    bounds: Option<TerminalBounds>,
     window_id: u64,
 ) -> io::Result<AlacrittyPty> {
-    tty::new(options, window_size_from_terminal_bounds(bounds), window_id)
+    let window_size = bounds.map_or(
+        WindowSize {
+            num_lines: 0,
+            num_cols: 0,
+            cell_width: 0,
+            cell_height: 0,
+        },
+        window_size_from_terminal_bounds,
+    );
+    tty::new(options, window_size, window_id)
 }
 
 pub(super) fn new_term(
@@ -971,6 +981,51 @@ pub(super) fn last_non_empty_lines(term: &Term<ZedListener>, line_count: usize) 
     lines
 }
 
+/// The terminal's modes as they are now, where `Content::mode` has those of
+/// the last frame drawn.
+pub(super) fn modes_now(term: &Term<ZedListener>) -> Modes {
+    terminal_modes_from_alacritty(*term.mode())
+}
+
+/// The text of the screen's last `count` rows, top to bottom, whatever part
+/// of the history shows. Rows the terminal wrapped stay apart.
+pub(super) fn screen_bottom_rows(term: &Term<ZedListener>, count: usize) -> Vec<String> {
+    let grid = term.grid();
+    let bottom = grid.bottommost_line().0;
+    let count = i32::try_from(count).unwrap_or(i32::MAX);
+    let top = bottom.saturating_sub(count).saturating_add(1).max(0);
+    (top..=bottom)
+        .map(|row| row_to_string(&grid[Line(row)]).trim_end().to_string())
+        .collect()
+}
+
+/// How the row `above_bottom` rows above the screen's last one is drawn:
+/// how many of its cells hold a character, and how many of those are dim
+/// (SGR 2), as a program draws a hint in an input row that holds nothing.
+pub(super) fn screen_row_dim_cells(term: &Term<ZedListener>, above_bottom: usize) -> (usize, usize) {
+    let grid = term.grid();
+    let above_bottom = i32::try_from(above_bottom).unwrap_or(i32::MAX);
+    let line = grid.bottommost_line().0.saturating_sub(above_bottom);
+    if line < grid.topmost_line().0 {
+        return (0, 0);
+    }
+    let row = &grid[Line(line)];
+    let shown = row[..Column(row.len())]
+        .iter()
+        .filter(|cell| !cell.c.is_whitespace() && cell.c != '\0');
+    let dim = shown.clone().filter(|cell| cell.flags.contains(Flags::DIM)).count();
+    (shown.count(), dim)
+}
+
+/// The text of every row, the history's included, top to bottom. Rows the
+/// terminal wrapped stay apart.
+pub(super) fn all_rows(term: &Term<ZedListener>) -> Vec<String> {
+    let grid = term.grid();
+    (grid.topmost_line().0..=grid.bottommost_line().0)
+        .map(|row| row_to_string(&grid[Line(row)]).trim_end().to_string())
+        .collect()
+}
+
 pub(super) fn update_vi_cursor_for_scroll(term: &mut Term<ZedListener>, scroll: Scroll) {
     match scroll {
         Scroll::Delta(delta) => {
@@ -1077,12 +1132,26 @@ fn process_line(line: String) -> Option<String> {
 /// The function achieves proper display and scrolling capabilities, at a cost of grid state not properly synchronized.
 /// This is enough for printing moderately-sized texts like task summaries, but might break or perform poorly for larger texts.
 pub(super) unsafe fn append_text_to_term(term: &mut Term<ZedListener>, text_lines: &[&str]) {
+    // A program can leave rows of its own below the cursor, such as Claude
+    // Code's footer under its input row; the text goes below them.
+    let cursor_line = term.grid().cursor.point.line.0;
+    let last_used_line = (cursor_line..term.screen_lines() as i32)
+        .rev()
+        .find(|line| !row_to_string(&term.grid()[Line(*line)]).trim().is_empty());
+    if let Some(line) = last_used_line.filter(|line| *line > cursor_line) {
+        term.grid_mut().cursor.point.line = Line(line);
+    }
     term.newline();
     term.grid_mut().cursor.point.column = Column(0);
     for line in text_lines {
+        // A full-screen program that ended without restoring the screen,
+        // such as one whose connection dropped, left its own text there,
+        // also on the row a long line wraps onto.
+        term.clear_line(LineClearMode::Right);
         for character in line.chars() {
             term.input(character);
         }
+        term.clear_line(LineClearMode::Right);
         term.newline();
         term.grid_mut().cursor.point.column = Column(0);
     }
@@ -1201,5 +1270,40 @@ mod tests {
         set_selection(&mut term, Some(&selection));
 
         assert_eq!(selection_text(&term).as_deref(), Some("zms-demo.target"));
+    }
+
+    #[test]
+    fn appended_text_goes_below_the_rows_a_program_left() {
+        let config = pty_term_config(1000, SettingsCursorShape::default());
+        let (events_tx, _events_rx) = futures::channel::mpsc::unbounded();
+        let mut term = Term::new(config, &TerminalBounds::default(), ZedListener(events_tx));
+        let columns = term.columns();
+        // A program's last screen, with its cursor above the bottom rows, as
+        // Claude Code's input row is above its footer.
+        for line in 0..3 {
+            term.goto(line, 0);
+            for _ in 0..columns {
+                term.input('x');
+            }
+        }
+        term.goto(0, 5);
+        let line = "y".repeat(columns + 10);
+        unsafe { append_text_to_term(&mut term, &[line.as_str()]) };
+
+        let row_text = |line: i32| -> String {
+            (0..columns)
+                .map(|column| term.grid()[Line(line)][Column(column)].c)
+                .collect::<String>()
+        };
+        let lines = term.screen_lines() as i32;
+        // The text and the row it wraps onto end at the bottom; the program's
+        // rows stay above it, whole.
+        let wrapped = (0..lines)
+            .rev()
+            .find(|line| !row_text(*line).trim().is_empty())
+            .unwrap();
+        assert_eq!(row_text(wrapped).trim_end(), "y".repeat(10));
+        assert_eq!(row_text(wrapped - 1), "y".repeat(columns));
+        assert_eq!(row_text(wrapped - 2), "x".repeat(columns));
     }
 }

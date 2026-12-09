@@ -3,7 +3,7 @@ use anyhow::Result;
 use editor::items::open_resolved_target;
 use gpui::{Context, Task, TaskExt, WeakEntity, Window};
 use std::path::PathBuf;
-use terminal::PathLikeTarget;
+use terminal::{PathLikeTarget, Range};
 use workspace::path_link::PathMatching;
 #[cfg(not(test))]
 use workspace::path_link::resolve_open_target;
@@ -43,28 +43,24 @@ fn possible_hover_target(
     #[cfg(test)] background_path_checks: BackgroundPathChecks,
 ) -> Task<()> {
     #[cfg(not(test))]
-    let file_to_open_task = resolve_open_target(
-        workspace,
-        PathMatching::Heuristic,
-        &path_like_target.maybe_path,
-        path_like_target.working_directory.as_deref(),
-        cx,
-    );
+    let file_to_open_task = resolve_path_like_target(workspace, path_like_target, cx);
     #[cfg(test)]
-    let file_to_open_task = resolve_open_target_with_fs_checks(
-        workspace,
-        PathMatching::Heuristic,
-        &path_like_target.maybe_path,
-        path_like_target.working_directory.as_deref(),
-        cx,
-        background_path_checks,
-    );
+    let file_to_open_task =
+        resolve_path_like_target(workspace, path_like_target, cx, background_path_checks);
     cx.spawn(async move |terminal_view, cx| {
         let file_to_open = file_to_open_task.await;
         terminal_view
             .update(cx, |terminal_view, cx| {
                 match file_to_open {
-                    Some(OpenTarget::Path(path, ..) | OpenTarget::Worktree(path, ..)) => {
+                    Some((OpenTarget::Path(path, ..) | OpenTarget::Worktree(path, ..), piece)) => {
+                        let hovered_word = match piece {
+                            Some((word, word_match)) => HoveredWord {
+                                word,
+                                word_match,
+                                ..hovered_word
+                            },
+                            None => hovered_word,
+                        };
                         terminal_view.hover = Some(HoverTarget {
                             tooltip: path
                                 .to_string(&|path: &PathBuf| path.to_string_lossy().into_owned()),
@@ -119,34 +115,13 @@ fn possibly_open_target(
         return Task::ready(Ok(None));
     }
     let workspace = workspace.clone();
-    let path_like_target = path_like_target.clone();
-    cx.spawn_in(window, async move |terminal_view, cx| {
-        let Some(open_target) = terminal_view
-            .update(cx, |_, cx| {
-                #[cfg(not(test))]
-                {
-                    resolve_open_target(
-                        &workspace,
-                        PathMatching::Heuristic,
-                        &path_like_target.maybe_path,
-                        path_like_target.working_directory.as_deref(),
-                        cx,
-                    )
-                }
-                #[cfg(test)]
-                {
-                    resolve_open_target_with_fs_checks(
-                        &workspace,
-                        PathMatching::Heuristic,
-                        &path_like_target.maybe_path,
-                        path_like_target.working_directory.as_deref(),
-                        cx,
-                        background_path_checks,
-                    )
-                }
-            })?
-            .await
-        else {
+    #[cfg(not(test))]
+    let open_target_task = resolve_path_like_target(&workspace, path_like_target, cx);
+    #[cfg(test)]
+    let open_target_task =
+        resolve_path_like_target(&workspace, path_like_target, cx, background_path_checks);
+    cx.spawn_in(window, async move |_, cx| {
+        let Some((open_target, _)) = open_target_task.await else {
             return Ok(None);
         };
 
@@ -155,16 +130,70 @@ fn possibly_open_target(
     })
 }
 
+/// Resolves the path, or else the first of its shorter pieces that resolves,
+/// along with that piece.
+fn resolve_path_like_target(
+    workspace: &WeakEntity<Workspace>,
+    path_like_target: &PathLikeTarget,
+    cx: &mut Context<TerminalView>,
+    #[cfg(test)] background_path_checks: BackgroundPathChecks,
+) -> Task<Option<(OpenTarget, Option<(String, Range)>)>> {
+    let workspace = workspace.clone();
+    let path_like_target = path_like_target.clone();
+    cx.spawn(async move |_, cx| {
+        let pieces = path_like_target.shorter_paths.iter().cloned().map(Some);
+        for piece in std::iter::once(None).chain(pieces) {
+            let maybe_path = piece
+                .as_ref()
+                .map_or(path_like_target.maybe_path.as_str(), |(path, _)| path);
+            let working_directory = path_like_target.working_directory.as_deref();
+            let open_target = cx
+                .update(|cx| {
+                    #[cfg(not(test))]
+                    {
+                        resolve_open_target(
+                            &workspace,
+                            PathMatching::Heuristic,
+                            maybe_path,
+                            working_directory,
+                            cx,
+                        )
+                    }
+                    #[cfg(test)]
+                    {
+                        resolve_open_target_with_fs_checks(
+                            &workspace,
+                            PathMatching::Heuristic,
+                            maybe_path,
+                            working_directory,
+                            cx,
+                            background_path_checks,
+                        )
+                    }
+                })
+                .await;
+            if let Some(open_target) = open_target {
+                return Some((open_target, piece));
+            }
+        }
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::{
+        AppContext as _, Bounds, Modifiers, MouseMoveEvent, TestAppContext, point, px, size,
+    };
     use project::Project;
     use serde_json::json;
+    use settings::Settings as _;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
     use terminal::{
-        HoveredWord, Point, Range, TerminalBuilder,
-        terminal_settings::{AlternateScroll, CursorShape},
+        HoveredWord, MouseInputMode, Point, Range, TerminalBounds, TerminalBuilder,
+        terminal_settings::{AlternateScroll, CursorShape, TerminalSettings},
     };
     use util::path;
     use util::paths::PathStyle;
@@ -286,6 +315,7 @@ mod tests {
             PathLikeTarget {
                 maybe_path: maybe_path.to_string(),
                 working_directory,
+                shorter_paths: Vec::new(),
             },
             background_path_checks,
         )
@@ -525,6 +555,160 @@ mod tests {
                 test!("/test/file.txt", "/test/file.txt", "/test");
             }
         )
+    }
+
+    #[gpui::test]
+    async fn shorter_path_when_word_is_not_a_file(cx: &mut TestAppContext) {
+        let mut test_path_like = init_test(
+            cx,
+            vec![(path!("/test"), json!({ "compare.png": "" }))],
+            vec![path!("/test")],
+        )
+        .await;
+        let word = format!("{}，一共四行", path!("/test/compare.png"));
+        let piece_range = Range::new(Point::new(0, 0), Point::new(0, 16));
+        for background_path_checks in [
+            BackgroundPathChecks::LocalFileSystem,
+            BackgroundPathChecks::ProjectPathResolution,
+        ] {
+            let (hover_target, open_target) = test_path_like(
+                HoveredWord {
+                    word: word.clone(),
+                    word_match: Range::new(Point::new(0, 0), Point::new(0, 28)),
+                    id: 7,
+                },
+                PathLikeTarget {
+                    maybe_path: word.clone(),
+                    working_directory: None,
+                    shorter_paths: vec![
+                        (format!("{}，一共", path!("/test/compare.png")), piece_range),
+                        (path!("/test/compare.png").to_string(), piece_range),
+                    ],
+                },
+                background_path_checks,
+            )
+            .await;
+
+            let hover_target = hover_target.expect("the piece that is a file is hovered");
+            assert_eq!(hover_target.tooltip, path!("/test/compare.png"));
+            assert_eq!(hover_target.hovered_word.word, path!("/test/compare.png"));
+            assert_eq!(hover_target.hovered_word.word_match, piece_range);
+            assert_eq!(hover_target.hovered_word.id, 7);
+            assert_eq!(
+                open_target.map(|open_target| open_target.path().path.clone()),
+                Some(PathBuf::from(path!("/test/compare.png")))
+            );
+        }
+    }
+
+    /// Writes Chinese text into a terminal, hovers it with the secondary key
+    /// held, and checks what the view resolves and which cells it underlines.
+    #[gpui::test]
+    async fn hover_paths_run_into_chinese_text(app_cx: &mut TestAppContext) {
+        let fs = app_cx.update(AppState::test).fs.as_fake().clone();
+        app_cx.update(|cx| {
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        fs.insert_tree(
+            path!("/test"),
+            json!({ "compare.png": "", "proposal": { "3303.md": "" } }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/test"))], app_cx).await;
+        let (multi_workspace, cx) = app_cx
+            .add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let terminal = app_cx.new(|cx| {
+            TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        let (terminal_view, cx) = app_cx.add_window_view(|window, cx| {
+            TerminalView::new(
+                terminal.clone(),
+                workspace.downgrade(),
+                None,
+                project.downgrade(),
+                window,
+                cx,
+            )
+        });
+
+        let (line_height, cell_width) = (px(20.), px(10.));
+        cx.update(|window, cx| {
+            let regexes = TerminalSettings::get_global(cx)
+                .path_hyperlink_regexes
+                .clone();
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_path_hyperlink_regexes(&regexes, Duration::from_secs(1));
+                terminal.set_size(TerminalBounds::new(
+                    line_height,
+                    cell_width,
+                    Bounds::new(point(px(0.), px(0.)), size(px(800.), px(200.))),
+                ));
+                // Columns: `对比图在 ` takes 9 and `写好了：` 8.
+                let output = format!(
+                    "对比图在 {}，一共四行\r\n写好了：proposal/3303.md\r\n",
+                    path!("/test/compare.png")
+                );
+                terminal.write_output(output.as_bytes(), cx);
+                terminal.sync(window, cx);
+            });
+        });
+
+        let mut hover = |line: i32, column: usize| {
+            let position = point(
+                cell_width * (column as f32 + 0.5),
+                line_height * (line as f32 + 0.5),
+            );
+            cx.update(|window, cx| {
+                terminal.update(cx, |terminal, cx| {
+                    let event = MouseMoveEvent {
+                        position,
+                        modifiers: Modifiers::secondary_key(),
+                        pressed_button: None,
+                    };
+                    terminal.mouse_move(&event, MouseInputMode::ReportToTerminal, cx);
+                    terminal.sync(window, cx);
+                })
+            });
+            cx.run_until_parked();
+            terminal_view.read_with(cx, |terminal_view, cx| {
+                let hover = terminal_view.hover.as_ref()?;
+                // The element only draws a hover made for the word under the mouse.
+                let hovered_word = terminal.read(cx).last_content.last_hovered_word.as_ref()?;
+                (hover.hovered_word.id == hovered_word.id)
+                    .then(|| (hover.tooltip.clone(), hover.hovered_word.word_match))
+            })
+        };
+
+        assert_eq!(
+            hover(0, 12),
+            Some((
+                path!("/test/compare.png").to_string(),
+                Range::new(Point::new(0, 9), Point::new(0, 25))
+            ))
+        );
+        assert_eq!(hover(0, 30), None, "the text after the path");
+        assert_eq!(
+            hover(1, 10),
+            Some((
+                path!("/test/proposal/3303.md").to_string(),
+                Range::new(Point::new(1, 8), Point::new(1, 23))
+            ))
+        );
+        assert_eq!(
+            hover(0, 14).map(|(tooltip, _)| tooltip),
+            Some(path!("/test/compare.png").to_string()),
+            "back on the path after leaving it"
+        );
     }
 
     #[gpui::test]

@@ -1,0 +1,24 @@
+[package]
+name = "zed_term"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "zed-term"
+path = "src/main.rs"
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+claude_index.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+unicode-width.workspace = true
+uuid.workspace = true

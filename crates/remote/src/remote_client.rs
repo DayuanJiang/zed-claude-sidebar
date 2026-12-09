@@ -26,7 +26,7 @@ use futures::{
 };
 use gpui::{
     App, AppContext as _, AsyncApp, BackgroundExecutor, BorrowAppContext, Context, Entity,
-    EventEmitter, FutureExt, Global, Task, TaskExt, WeakEntity,
+    EventEmitter, FutureExt, Global, Subscription, Task, TaskExt, WeakEntity,
 };
 use parking_lot::Mutex;
 
@@ -163,7 +163,54 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_CONNECTION_TIMEOUT: Duration =
     Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 60 });
 
-pub const MAX_RECONNECT_ATTEMPTS: usize = 3;
+/// Reconnect attempts before giving up. Past the first few they are
+/// `MAX_RECONNECT_DELAY` apart, so the client keeps trying for about a day,
+/// for a host that is asleep or restarting. A server that has exited is told
+/// apart by the proxy's exit code, which stops the attempts at once.
+pub const MAX_RECONNECT_ATTEMPTS: usize = 24 * 60 * 2;
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+
+/// How long Zed waits after the computer's network changed before it acts on
+/// it: changes come in bursts, and the new network often needs a moment.
+const NETWORK_CHANGE_SETTLE: Duration = Duration::from_secs(1);
+
+/// After the network changed, a connection whose server doesn't answer a
+/// ping in this time, and which no longer reaches the host, connects again
+/// at once rather than after `MAX_MISSED_HEARTBEATS`, as one made over the
+/// network from before, such as another Wi-Fi, usually never answers again.
+const NETWORK_CHANGE_PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The first attempt starts at once. The network often needs a few seconds
+/// after the computer wakes from sleep, so the next ones come 1, 2, 4, 8 and
+/// 16 seconds apart.
+fn reconnect_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 | 1 => Duration::ZERO,
+        _ => Duration::from_secs(1 << (attempt - 2).min(5)).min(MAX_RECONNECT_DELAY),
+    }
+}
+
+/// Waits `delay` before the next attempt to connect again, or less once
+/// `retry_now` fires, and tells whether it did. A `retry_now` whose sender
+/// went without firing leaves the wait as it is.
+async fn wait_before_attempt(
+    delay: Duration,
+    retry_now: oneshot::Receiver<()>,
+    executor: &BackgroundExecutor,
+) -> bool {
+    let timer = executor.timer(delay).fuse();
+    let retry_now = async {
+        if retry_now.await.is_err() {
+            futures::future::pending::<()>().await;
+        }
+    }
+    .fuse();
+    futures::pin_mut!(timer, retry_now);
+    select_biased! {
+        _ = retry_now => true,
+        _ = timer => false,
+    }
+}
 
 enum State {
     Connecting,
@@ -253,6 +300,10 @@ impl State {
         matches!(self, Self::Reconnecting { .. })
     }
 
+    fn looks_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. } | Self::HeartbeatMissed { .. })
+    }
+
     fn heartbeat_recovered(self) -> Self {
         match self {
             Self::HeartbeatMissed {
@@ -334,6 +385,21 @@ pub struct RemoteClient {
     platform: RemotePlatform,
     os_version: Option<String>,
     state: Option<State>,
+    /// Why the last attempt to connect again failed, until one succeeds.
+    last_error: Option<String>,
+    /// Ends the wait before the next attempt to connect again, see
+    /// [`Self::retry_now`].
+    retry_now_tx: Option<oneshot::Sender<()>>,
+    /// The attempts after a [`Self::retry_now`] count from the first again.
+    restart_attempts: bool,
+    _system_wake: Option<Subscription>,
+    _network_change: Option<Subscription>,
+    /// What Zed does about the last change of the computer's network, see
+    /// [`Self::network_changed`].
+    network_check: Option<Task<()>>,
+    /// The check of the connection that a ping not answered after a network
+    /// change began, see [`Self::check_connection`].
+    connection_check: Option<Task<()>>,
 }
 
 #[derive(Debug)]
@@ -369,13 +435,50 @@ impl ConnectionIdentifier {
             ReleaseChannel::Stable => "".to_string(),
             release_channel => format!("{}-", release_channel.dev_name()),
         };
+        let tag = installation_tag();
         match self {
-            Self::Setup(setup_id) => format!("{identifier_prefix}setup-{setup_id}"),
+            Self::Setup(setup_id) => format!("{identifier_prefix}setup-{setup_id}-{tag}"),
             Self::Workspace(workspace_id) => {
-                format!("{identifier_prefix}workspace-{workspace_id}",)
+                format!("{identifier_prefix}workspace-{workspace_id}-{tag}",)
             }
         }
     }
+}
+
+/// Tells this Zed apart from Zed on another computer, or with another data
+/// folder, connected to the same host. The server on the host is named after
+/// the identifier, and connecting anew ends a running server of that name, so
+/// two clients that both counted to `setup-1` cut each other off. The tag is
+/// kept in the data folder, so Zed reaches its own servers again after a
+/// restart. A stateless Zed keeps no data, and gets a tag of its own.
+fn installation_tag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| {
+        if cfg!(any(test, feature = "test-support")) {
+            return "test".to_string();
+        }
+        let new_tag = || {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos() as u64)
+                .unwrap_or_default();
+            let mixed = (nanos ^ u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            format!("{:04x}", mixed >> 48)
+        };
+        if std::env::var_os("ZED_STATELESS").is_some_and(|value| !value.is_empty()) {
+            return new_tag();
+        }
+        let path = paths::data_dir().join("remote_client_tag");
+        if let Ok(saved) = std::fs::read_to_string(&path) {
+            let saved = saved.trim();
+            if saved.len() == 4 && saved.chars().all(|char| char.is_ascii_hexdigit()) {
+                return saved.to_string();
+            }
+        }
+        let tag = new_tag();
+        std::fs::write(&path, &tag).log_err();
+        tag
+    })
 }
 
 pub async fn connect(
@@ -444,6 +547,18 @@ impl RemoteClient {
                     platform,
                     os_version: os_version.clone(),
                     state: Some(State::Connecting),
+                    last_error: None,
+                    retry_now_tx: None,
+                    restart_attempts: false,
+                    _system_wake: None,
+                    _network_change: None,
+                    network_check: None,
+                    connection_check: None,
+                });
+                cx.update(|cx| {
+                    cx.default_global::<ConnectionPool>()
+                        .clients
+                        .push(this.downgrade())
                 });
 
                 let io_task = remote_connection.start_proxy(
@@ -502,6 +617,26 @@ impl RemoteClient {
 
                 let heartbeat_task = Self::heartbeat(this.downgrade(), connection_activity_rx, cx);
 
+                // GPUI's timers stand still while the computer sleeps, so a
+                // wait between attempts from before the sleep would go on
+                // after it, while the network is often back.
+                let system_wake = cx.update(|cx| {
+                    let this = this.downgrade();
+                    cx.on_system_wake(move |cx| {
+                        this.update(cx, |this, _| {
+                            if this.retry_now() {
+                                log::info!("the computer woke, trying to reconnect now");
+                            }
+                        })
+                        .ok();
+                    })
+                });
+                let network_change = cx.update(|cx| {
+                    let this = this.downgrade();
+                    cx.on_network_change(move |cx| {
+                        this.update(cx, |this, cx| this.network_changed(cx)).ok();
+                    })
+                });
                 this.update(cx, |this, _| {
                     this.state = Some(State::Connected {
                         remote_connection,
@@ -509,6 +644,8 @@ impl RemoteClient {
                         multiplex_task,
                         heartbeat_task,
                     });
+                    this._system_wake = Some(system_wake);
+                    this._network_change = Some(network_change);
                 });
 
                 // Use the same `remote_*` property schema as the forwarded
@@ -585,6 +722,16 @@ impl RemoteClient {
     }
 
     fn reconnect(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.reconnect_after_check(None, cx)
+    }
+
+    /// `still_answers` is what a check of the connection just found, when
+    /// the caller made one.
+    fn reconnect_after_check(
+        &mut self,
+        still_answers: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let can_reconnect = self
             .state
             .as_ref()
@@ -627,8 +774,17 @@ impl RemoteClient {
                 attempts,
                 remote_connection,
                 delegate,
-                ..
-            } => (attempts, remote_connection, delegate),
+                error,
+            } => {
+                self.last_error = Some(format!("{error:#}"));
+                cx.notify();
+                let attempts = if std::mem::take(&mut self.restart_attempts) {
+                    0
+                } else {
+                    attempts
+                };
+                (attempts, remote_connection, delegate)
+            }
             State::Connecting
             | State::Reconnecting
             | State::ReconnectExhausted
@@ -654,7 +810,16 @@ impl RemoteClient {
 
         let unique_identifier = self.unique_identifier.clone();
         let client = self.client.clone();
+        let delay = reconnect_delay(attempts);
+        let (retry_now_tx, retry_now_rx) = oneshot::channel();
+        self.retry_now_tx = Some(retry_now_tx);
         let reconnect_task = cx.spawn(async move |this, cx| {
+            if !delay.is_zero()
+                && wait_before_attempt(delay, retry_now_rx, cx.background_executor()).await
+            {
+                log::info!("trying to reconnect now, not waiting {delay:?}");
+            }
+
             macro_rules! failed {
                 ($error:expr, $attempts:expr, $remote_connection:expr, $delegate:expr) => {
                     delegate.set_status(Some(&format!("{error:#}", error = $error)), cx);
@@ -667,7 +832,36 @@ impl RemoteClient {
                 };
             }
 
-            if let Err(error) = remote_connection
+            // Every terminal on the host goes over this connection too, and
+            // ends with it; it stays while it still reaches the host, and
+            // only the server's proxy starts again. An ssh on a dead network
+            // can hang, so the check gets 5 s.
+            let after_network_change = still_answers.is_some();
+            let still_answers = match still_answers {
+                Some(still_answers) => still_answers,
+                None => remote_connection
+                    .still_answers()
+                    .with_timeout(Duration::from_secs(5), cx.background_executor())
+                    .await
+                    .unwrap_or(false),
+            };
+            if still_answers {
+                log::info!("the connection to the host still answers, keeping it");
+            } else if cx.update_global(|pool: &mut ConnectionPool, cx| {
+                pool.serves_a_connected_client(&remote_connection, after_network_change, cx)
+            }) {
+                // The projects on a host share the connection, and a server
+                // that answers another project over it is better proof than
+                // the check, which a busy host fails. On 2026-11-18 one of
+                // ten projects on the MacBook Pro failed to connect again
+                // twice; its third attempt failed the check and ended the
+                // connection the nine others had just connected over
+                // (22:16:53), and every tab with it; at 22:18:38 the same
+                // happened to the one project that had got through.
+                log::info!(
+                    "another project is connected over the connection to the host, keeping it"
+                );
+            } else if let Err(error) = remote_connection
                 .kill()
                 .await
                 .context("Failed to kill remote_connection process")
@@ -758,6 +952,7 @@ impl RemoteClient {
                 });
 
                 if reconnected {
+                    this.last_error = None;
                     cx.emit(RemoteClientEvent::Reconnected);
                 }
 
@@ -829,6 +1024,12 @@ impl RemoteClient {
                         } else if missed_heartbeats != 0 {
                             missed_heartbeats = 0;
                         } else {
+                            // The next heartbeat is due as well; the timer
+                            // is done and wouldn't fire again, so a server
+                            // that stops answering while nothing else comes
+                            // from it was never noticed.
+                            keepalive_timer
+                                .set(cx.background_executor().timer(HEARTBEAT_INTERVAL).fuse());
                             continue;
                         }
 
@@ -1028,6 +1229,122 @@ impl RemoteClient {
         self.connection_state() == ConnectionState::Disconnected
     }
 
+    /// Why the last attempt to connect again failed, while Zed keeps trying
+    /// or after it gave up.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// The server on the host has exited, which Zed connecting again can't
+    /// fix: the project has to open again. [`ConnectionState::Disconnected`]
+    /// also stands for having given up.
+    pub fn server_not_running(&self) -> bool {
+        self.state_is(State::is_server_not_running)
+    }
+
+    /// Ends the wait before the next attempt to connect again, as when you
+    /// want the host now or the computer woke; the attempts after it count
+    /// from the first again. Tells whether Zed was waiting: nothing happens
+    /// while connected, during an attempt, or once Zed gave up.
+    pub fn retry_now(&mut self) -> bool {
+        let waiting = self
+            .retry_now_tx
+            .take()
+            .is_some_and(|retry_now_tx| retry_now_tx.send(()).is_ok());
+        if waiting {
+            self.restart_attempts = true;
+        }
+        waiting
+    }
+
+    /// After the computer's network changed and settled: a wait before the
+    /// next attempt to connect again ends, and a connection that looks
+    /// connected but whose server doesn't answer a ping at once, and which
+    /// no longer reaches the host either, connects again. A later change
+    /// starts the wait and the ping over.
+    fn network_changed(&mut self, cx: &mut Context<Self>) {
+        self.network_check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NETWORK_CHANGE_SETTLE).await;
+            let client = this
+                .update(cx, |this, _| {
+                    if this.retry_now() {
+                        log::info!("the network changed, trying to reconnect now");
+                        return None;
+                    }
+                    this.state_is(State::looks_connected)
+                        .then(|| this.client.clone())
+                })
+                .ok()
+                .flatten();
+            let Some(client) = client else {
+                return;
+            };
+            if client.ping(NETWORK_CHANGE_PING_TIMEOUT).await.is_ok() {
+                return;
+            }
+            this.update(cx, |this, cx| this.check_connection(cx)).ok();
+        }));
+    }
+
+    /// After a ping that wasn't answered after a network change: a
+    /// connection that still reaches the host stays as it is, proxy and
+    /// all, and the heartbeat goes on judging the server: on 2026-11-18 the
+    /// two Macs reconnected 47 times (38 and 9) after a network that stood
+    /// still for 8 to 13 s, found the connection answering, and started
+    /// only the proxies again, which left every project "reconnecting" for
+    /// a moment and failed what the sidebar was reading.
+    ///
+    /// The check is a task of its own, which a later network change leaves
+    /// to finish, so a connection that is gone is ended at most 9 s after
+    /// the change whose ping failed, as when the reconnect made the check
+    /// (before 2026-11-18). As a part of `network_check` it started over,
+    /// wait and ping included, with a change that came during its 5 s, which
+    /// a connection made over another Wi-Fi takes in full: on the MacBook
+    /// Pro on 2026-11-18 a change came 1 to 3 s after a ping had failed
+    /// three times (12:53:58, 17:05:06, 17:14:09).
+    fn check_connection(&mut self, cx: &mut Context<Self>) {
+        if self.connection_check.is_some() {
+            return;
+        }
+        let Some(connection) = self
+            .state_is(State::looks_connected)
+            .then(|| self.remote_connection())
+            .flatten()
+        else {
+            return;
+        };
+        self.connection_check = Some(cx.spawn(async move |this, cx| {
+            let still_answers = connection
+                .still_answers()
+                .with_timeout(Duration::from_secs(5), cx.background_executor())
+                .await
+                .unwrap_or(false);
+            this.update(cx, |this, cx| {
+                this.connection_check = None;
+                if still_answers {
+                    log::info!(
+                        "the network changed and the server didn't answer within \
+                         {NETWORK_CHANGE_PING_TIMEOUT:?}, but the connection still answers, keeping both"
+                    );
+                } else if this.state_is(State::looks_connected) {
+                    log::warn!(
+                        "the network changed and the server didn't answer within \
+                         {NETWORK_CHANGE_PING_TIMEOUT:?}, reconnecting"
+                    );
+                    this.reconnect_after_check(Some(false), cx)
+                        .context("failed to start reconnect process after the network changed")
+                        .log_err();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_network_change(&mut self, cx: &mut Context<Self>) {
+        self.network_changed(cx);
+    }
+
     pub fn path_style(&self) -> PathStyle {
         self.path_style
     }
@@ -1133,6 +1450,18 @@ impl RemoteClient {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_hang(&self, cx: &App) {
+        let opts = self.connection_options();
+        match cx.global::<ConnectionPool>().connections.get(&opts) {
+            Some(ConnectionPoolEntry::Connected(connection)) => connection
+                .upgrade()
+                .expect("connection was dropped")
+                .simulate_hang(),
+            _ => panic!("missing test connection"),
+        }
+    }
+
     /// Creates a mock connection pair for testing.
     ///
     /// This is the recommended way to create mock remote connections for tests.
@@ -1223,11 +1552,55 @@ enum ConnectionPoolEntry {
 #[derive(Default)]
 struct ConnectionPool {
     connections: HashMap<RemoteConnectionOptions, ConnectionPoolEntry>,
+    /// Every client, to tell which of them share a connection.
+    clients: Vec<WeakEntity<RemoteClient>>,
 }
 
 impl Global for ConnectionPool {}
 
 impl ConnectionPool {
+    /// Whether the server of some client answers over `connection`: that
+    /// client is connected, with no heartbeat missed, and, for a caller
+    /// whose own check followed a network change (`after_network_change`),
+    /// isn't checking the connection itself.
+    fn serves_a_connected_client(
+        &mut self,
+        connection: &Arc<dyn RemoteConnection>,
+        after_network_change: bool,
+        cx: &App,
+    ) -> bool {
+        self.clients.retain(|client| client.upgrade().is_some());
+        self.clients
+            .iter()
+            .filter_map(|client| client.upgrade())
+            .any(|client| {
+                let client = client.read(cx);
+                // A client shows a server that stopped answering only with
+                // its first missed heartbeat, up to 10 s later, so after a
+                // network change, when the connection is judged within 9 s,
+                // "connected" can be older than the check that just failed.
+                // Its own ping after the change is newer: a client whose
+                // ping wasn't answered checks the connection too, and is no
+                // proof against the check. The clients on a connection that
+                // was gone otherwise kept it for each other, all but the
+                // last whose check ended, and tried to connect over it.
+                //
+                // A caller that connects again for a reason of its own, as
+                // after a failed attempt, has no ping to set against theirs
+                // and leaves the connection to the checks that are running:
+                // each ends a connection that is gone within its 5 s, and
+                // one that passes shows that the caller's check, which a
+                // busy host fails, was wrong. Counting them out there too
+                // (for a day, 2026-11-19) let one project that was
+                // connecting again end the connection of nine whose checks
+                // a network back within seconds would have passed.
+                (client.connection_check.is_none() || !after_network_change)
+                    && client
+                        .connection()
+                        .is_some_and(|theirs| Arc::ptr_eq(&theirs, connection))
+            })
+    }
+
     fn connect(
         &mut self,
         opts: RemoteConnectionOptions,
@@ -1389,6 +1762,404 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use rpc::{ErrorCodeExt, proto::ErrorCode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[test]
+    fn test_reconnect_attempts_back_off_and_last_about_a_day() {
+        let delays = (1..=8).map(reconnect_delay).collect::<Vec<_>>();
+        assert_eq!(
+            delays,
+            [0, 1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs),
+            "the first attempt starts at once"
+        );
+        let total = (1..=MAX_RECONNECT_ATTEMPTS)
+            .map(reconnect_delay)
+            .sum::<Duration>();
+        assert!(total > Duration::from_secs(23 * 60 * 60));
+        assert!(total < Duration::from_secs(25 * 60 * 60));
+    }
+
+    #[gpui::test]
+    async fn test_retry_now_ends_the_wait_between_attempts(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let wait = |retry_now| {
+            let done = Arc::new(Mutex::new(None));
+            let task = executor.spawn({
+                let executor = executor.clone();
+                let done = done.clone();
+                async move {
+                    let early =
+                        wait_before_attempt(Duration::from_secs(30), retry_now, &executor).await;
+                    *done.lock() = Some(early);
+                }
+            });
+            (task, done)
+        };
+
+        let (retry_now, retry_now_rx) = oneshot::channel();
+        let (_task, done) = wait(retry_now_rx);
+        cx.run_until_parked();
+        assert_eq!(*done.lock(), None, "it waits");
+        retry_now.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(*done.lock(), Some(true), "it ended early");
+
+        // A sender that goes without firing, as when the client goes,
+        // leaves the wait to its timer.
+        let (retry_now, retry_now_rx) = oneshot::channel::<()>();
+        let (_task, done) = wait(retry_now_rx);
+        drop(retry_now);
+        cx.run_until_parked();
+        assert_eq!(*done.lock(), None, "it still waits");
+        executor.advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert_eq!(*done.lock(), Some(false));
+    }
+
+    /// A connection whose server answers each proxy by itself, so several
+    /// clients can share it, which the mock transport's one server can't.
+    struct SharedConnection {
+        options: RemoteConnectionOptions,
+        /// What `still_answers` says.
+        answers: AtomicBool,
+        /// `still_answers` never says, as an ssh over a network that is
+        /// gone.
+        hangs: AtomicBool,
+        /// The server answers nothing, as on a busy host.
+        silent: Arc<AtomicBool>,
+        kills: AtomicUsize,
+        proxies: AtomicUsize,
+    }
+
+    impl SharedConnection {
+        fn new(id: u64, cx: &mut TestAppContext) -> Arc<Self> {
+            let options = RemoteConnectionOptions::Mock(
+                crate::transport::mock::MockConnectionOptions { id },
+            );
+            let connection = Arc::new(Self {
+                options: options.clone(),
+                answers: AtomicBool::new(false),
+                hangs: AtomicBool::new(false),
+                silent: Arc::default(),
+                kills: AtomicUsize::new(0),
+                proxies: AtomicUsize::new(0),
+            });
+            cx.update(|cx| {
+                release_channel::init(Version::new(0, 0, 0), cx);
+                let pooled: Arc<dyn RemoteConnection> = connection.clone();
+                cx.default_global::<ConnectionPool>()
+                    .connections
+                    .insert(options, ConnectionPoolEntry::Connected(Arc::downgrade(&pooled)));
+            });
+            connection
+        }
+
+        async fn client(self: &Arc<Self>, cx: &mut TestAppContext) -> Entity<RemoteClient> {
+            let (_cancel, cancellation) = oneshot::channel();
+            let client = cx.update(|cx| {
+                RemoteClient::new(
+                    ConnectionIdentifier::setup(),
+                    self.clone(),
+                    cancellation,
+                    Arc::new(crate::transport::mock::MockDelegate),
+                    cx,
+                )
+            });
+            client.await.unwrap().unwrap()
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl RemoteConnection for SharedConnection {
+        fn start_proxy(
+            &self,
+            _unique_identifier: String,
+            _reconnect: bool,
+            incoming_tx: UnboundedSender<Envelope>,
+            mut outgoing_rx: UnboundedReceiver<Envelope>,
+            mut connection_activity_tx: Sender<()>,
+            _delegate: Arc<dyn RemoteClientDelegate>,
+            cx: &mut AsyncApp,
+        ) -> Task<Result<i32>> {
+            self.proxies.fetch_add(1, SeqCst);
+            let silent = self.silent.clone();
+            cx.background_spawn(async move {
+                let mut id = 1;
+                incoming_tx
+                    .unbounded_send(proto::RemoteStarted {}.into_envelope(id, None, None))
+                    .ok();
+                while let Some(envelope) = outgoing_rx.next().await {
+                    let asks = matches!(
+                        envelope.payload,
+                        Some(
+                            proto::envelope::Payload::Ping(_)
+                                | proto::envelope::Payload::FlushBufferedMessages(_)
+                        )
+                    );
+                    if !asks || silent.load(SeqCst) {
+                        continue;
+                    }
+                    id += 1;
+                    connection_activity_tx.try_send(()).ok();
+                    incoming_tx
+                        .unbounded_send(proto::Ack {}.into_envelope(id, Some(envelope.id), None))
+                        .ok();
+                }
+                Ok(0)
+            })
+        }
+
+        fn upload_directory(
+            &self,
+            _src_path: PathBuf,
+            _dest_path: RemotePathBuf,
+            _cx: &App,
+        ) -> Task<Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        async fn kill(&self) -> Result<()> {
+            self.kills.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        async fn still_answers(&self) -> bool {
+            if self.hangs.load(SeqCst) {
+                futures::future::pending::<()>().await;
+            }
+            self.answers.load(SeqCst)
+        }
+
+        fn has_been_killed(&self) -> bool {
+            self.kills.load(SeqCst) > 0
+        }
+
+        fn build_command(
+            &self,
+            _program: Option<String>,
+            _args: &[String],
+            _env: &HashMap<String, String>,
+            _working_dir: Option<String>,
+            _port_forward: Option<(u16, String, u16)>,
+            _interactive: Interactive,
+        ) -> Result<CommandTemplate> {
+            anyhow::bail!("this connection runs no commands")
+        }
+
+        fn build_forward_ports_command(
+            &self,
+            _forwards: Vec<(u16, String, u16)>,
+        ) -> Result<CommandTemplate> {
+            anyhow::bail!("this connection forwards no ports")
+        }
+
+        fn connection_options(&self) -> RemoteConnectionOptions {
+            self.options.clone()
+        }
+
+        fn path_style(&self) -> PathStyle {
+            PathStyle::local()
+        }
+
+        fn remote_platform(&self) -> RemotePlatform {
+            RemotePlatform {
+                os: RemoteOs::Linux,
+                arch: RemoteArch::X86_64,
+            }
+        }
+
+        fn remote_os_version(&self) -> Option<String> {
+            None
+        }
+
+        fn shell(&self) -> String {
+            "sh".to_owned()
+        }
+
+        fn default_system_shell(&self) -> String {
+            "sh".to_owned()
+        }
+
+        fn has_wsl_interop(&self) -> bool {
+            false
+        }
+    }
+
+    /// The projects on a host share one connection, which every terminal on
+    /// the host goes over as well. A project whose own attempt to connect
+    /// again fails, on a host too busy to answer the check of the connection
+    /// in time, leaves the connection alone while another project is
+    /// connected over it. On 2026-11-18 one project of ten on the MacBook Pro
+    /// ended the connection nine had just connected over, and every tab.
+    #[gpui::test]
+    async fn test_a_reconnect_keeps_a_connection_another_client_is_connected_over(
+        cx: &mut TestAppContext,
+    ) {
+        let connection = SharedConnection::new(9001, cx);
+        let first = connection.client(cx).await;
+        let second = connection.client(cx).await;
+        let state = |client: &Entity<RemoteClient>, cx: &mut TestAppContext| {
+            client.read_with(cx, |client, _| client.connection_state())
+        };
+        assert_eq!(state(&first, cx), ConnectionState::Connected);
+        assert_eq!(state(&second, cx), ConnectionState::Connected);
+
+        first.update(cx, |client, cx| client.reconnect(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            connection.kills.load(SeqCst),
+            0,
+            "the second client is connected over the connection"
+        );
+        assert_eq!(connection.proxies.load(SeqCst), 3, "only the proxy starts again");
+        assert_eq!(state(&first, cx), ConnectionState::Connected);
+        assert_eq!(state(&second, cx), ConnectionState::Connected);
+
+        // With no client connected over it, a connection that doesn't
+        // answer is ended, and a new one made.
+        first.update(cx, |client, cx| client.reconnect(cx)).unwrap();
+        second.update(cx, |client, cx| client.reconnect(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(connection.kills.load(SeqCst) > 0);
+    }
+
+    /// After the network changed, a server that is late with its answer over
+    /// a connection that still reaches the host keeps its proxy: the two
+    /// Macs started the proxies again 47 times so on 2026-11-18.
+    #[gpui::test]
+    async fn test_a_network_change_keeps_a_connection_that_still_answers(
+        cx: &mut TestAppContext,
+    ) {
+        let connection = SharedConnection::new(9002, cx);
+        let client = connection.client(cx).await;
+        let network_changes = |cx: &mut TestAppContext| {
+            client.update(cx, |client, cx| client.network_changed(cx));
+            cx.executor().advance_clock(NETWORK_CHANGE_SETTLE);
+            cx.run_until_parked();
+            cx.executor().advance_clock(NETWORK_CHANGE_PING_TIMEOUT);
+            cx.run_until_parked();
+        };
+
+        connection.silent.store(true, SeqCst);
+        connection.answers.store(true, SeqCst);
+        network_changes(cx);
+        assert_eq!(connection.proxies.load(SeqCst), 1, "the proxy stays");
+        assert_eq!(connection.kills.load(SeqCst), 0);
+        assert!(client.read_with(cx, |client, _| client.state_is(State::looks_connected)));
+
+        // A connection that no longer reaches the host connects again.
+        connection.answers.store(false, SeqCst);
+        network_changes(cx);
+        assert_eq!(connection.kills.load(SeqCst), 1);
+    }
+
+    /// A connection that is gone is ended 9 s after the network change: 1 s
+    /// for the network to settle, 3 s for the ping and 5 s for the check of
+    /// the connection, also when the network changes again during the
+    /// check. The check started over with such a change for a day
+    /// (2026-11-18), wait and ping included.
+    #[gpui::test]
+    async fn test_a_network_change_during_the_check_leaves_it_to_finish(cx: &mut TestAppContext) {
+        let connection = SharedConnection::new(9003, cx);
+        let client = connection.client(cx).await;
+        let passes = |seconds: u64, cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+        };
+
+        connection.silent.store(true, SeqCst);
+        connection.hangs.store(true, SeqCst);
+        client.update(cx, |client, cx| client.network_changed(cx));
+        passes(1, cx);
+        passes(3, cx);
+        passes(2, cx);
+        assert_eq!(connection.kills.load(SeqCst), 0, "the check has 3 s left");
+        client.update(cx, |client, cx| client.network_changed(cx));
+        passes(1, cx);
+        passes(2, cx);
+        assert_eq!(connection.kills.load(SeqCst), 1);
+    }
+
+    /// After a network change that took the connection, every project on
+    /// the host checks it, and the checks end one after another. The first
+    /// to end doesn't keep the connection for the projects whose checks are
+    /// still running: they look connected until their first missed
+    /// heartbeat, and each would connect again over a connection that is
+    /// gone.
+    #[gpui::test]
+    async fn test_a_client_that_checks_the_connection_does_not_keep_it(cx: &mut TestAppContext) {
+        let connection = SharedConnection::new(9004, cx);
+        let first = connection.client(cx).await;
+        let second = connection.client(cx).await;
+        let passes = |milliseconds: u64, cx: &mut TestAppContext| {
+            cx.executor()
+                .advance_clock(Duration::from_millis(milliseconds));
+            cx.run_until_parked();
+        };
+
+        connection.silent.store(true, SeqCst);
+        connection.hangs.store(true, SeqCst);
+        first.update(cx, |client, cx| client.network_changed(cx));
+        passes(100, cx);
+        second.update(cx, |client, cx| client.network_changed(cx));
+        passes(900, cx);
+        passes(3000, cx);
+        passes(4900, cx);
+        assert_eq!(connection.kills.load(SeqCst), 0);
+        passes(100, cx);
+        assert_eq!(
+            second.read_with(cx, |client, _| client.connection_state()),
+            ConnectionState::Connected,
+            "the second client has missed no heartbeat, and its check has 100 ms left"
+        );
+        assert_eq!(connection.kills.load(SeqCst), 1);
+    }
+
+    /// A client that connects again for a reason of its own, as after an
+    /// attempt that failed, and whose check of the connection fails, leaves
+    /// the connection to the clients that are checking it after a network
+    /// change: a network that is back within their 5 s passes their checks,
+    /// and a connection that is gone is ended by the first of them.
+    #[gpui::test]
+    async fn test_a_reconnect_leaves_the_connection_to_a_client_that_checks_it(
+        cx: &mut TestAppContext,
+    ) {
+        let connection = SharedConnection::new(9005, cx);
+        let first = connection.client(cx).await;
+        let second = connection.client(cx).await;
+        let passes = |milliseconds: u64, cx: &mut TestAppContext| {
+            cx.executor()
+                .advance_clock(Duration::from_millis(milliseconds));
+            cx.run_until_parked();
+        };
+
+        connection.silent.store(true, SeqCst);
+        connection.hangs.store(true, SeqCst);
+        second.update(cx, |client, cx| client.network_changed(cx));
+        passes(1000, cx);
+        passes(2500, cx);
+        first.update(cx, |client, cx| client.reconnect(cx)).unwrap();
+        passes(500, cx);
+        assert!(second.read_with(cx, |client, _| client.connection_check.is_some()));
+        passes(4500, cx);
+        assert_eq!(
+            connection.proxies.load(SeqCst),
+            3,
+            "the first client's check has ended, and it starts its proxy again"
+        );
+        assert_eq!(
+            connection.kills.load(SeqCst),
+            0,
+            "the second client's check has 500 ms left"
+        );
+
+        passes(500, cx);
+        assert_eq!(
+            connection.kills.load(SeqCst),
+            1,
+            "the second client's check ends a connection that is gone"
+        );
+    }
 
     #[test]
     fn test_ssh_display_name_prefers_nickname() {
@@ -1633,6 +2404,11 @@ pub trait RemoteConnection: Send + Sync {
         cx: &App,
     ) -> Task<Result<()>>;
     async fn kill(&self) -> Result<()>;
+    /// The connection still reaches the host, as when only the server there
+    /// stopped answering; see `reconnect`.
+    async fn still_answers(&self) -> bool {
+        false
+    }
     fn has_been_killed(&self) -> bool;
     fn shares_network_interface(&self) -> bool {
         false
@@ -1663,6 +2439,11 @@ pub trait RemoteConnection: Send + Sync {
 
     #[cfg(any(test, feature = "test-support"))]
     fn simulate_disconnect(&self, _: &AsyncApp) {}
+
+    /// Stops carrying messages either way while the connection stays up, as
+    /// on a network that went away; starting the proxy again ends it.
+    #[cfg(any(test, feature = "test-support"))]
+    fn simulate_hang(&self) {}
 }
 
 type ResponseChannels = Mutex<HashMap<MessageId, oneshot::Sender<(Envelope, oneshot::Sender<()>)>>>;

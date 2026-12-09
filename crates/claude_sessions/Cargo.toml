@@ -1,0 +1,32 @@
+[package]
+name = "claude_sessions"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/claude_sessions.rs"
+doctest = false
+
+[dependencies]
+aho-corasick.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+claude_index.workspace = true
+collections.workspace = true
+fs.workspace = true
+futures.workspace = true
+gpui.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

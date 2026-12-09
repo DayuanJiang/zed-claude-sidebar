@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Builds zed-term, which the Claude sidebar sends to the SSH hosts that lack
+# it (crates/zed_term), for the platforms Zed carries it for: Linux x86_64
+# and aarch64, static with musl, and, on a Mac, macOS arm64. They go into
+# <folder> as linux-x86_64, linux-aarch64 and macos-aarch64, the names the
+# sidebar looks for in Zed.app/Contents/Resources/zed-term.
+set -euo pipefail
+
+out=${1:?usage: script/zed-term-binaries <folder>}
+mkdir -p "$out"
+cd "$(dirname "$0")/.."
+
+# Small and without debug info: each goes over SSH to every host once.
+export CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_DEBUG=false
+
+# zed-term has no C code, so the linker that comes with Rust links the
+# static Linux builds on any machine.
+for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+    linker_var="CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER"
+    env "$linker_var=rust-lld" cargo build -q -p zed_term --release --target "$target"
+done
+cp target/x86_64-unknown-linux-musl/release/zed-term "$out/linux-x86_64"
+cp target/aarch64-unknown-linux-musl/release/zed-term "$out/linux-aarch64"
+
+if [[ "$(uname -s)" == Darwin ]]; then
+    cargo build -q -p zed_term --release --target aarch64-apple-darwin
+    cp target/aarch64-apple-darwin/release/zed-term "$out/macos-aarch64"
+fi
+ls -l "$out"

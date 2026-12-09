@@ -43,6 +43,7 @@ pub struct OpenPathDelegate {
     render_footer:
         Arc<dyn Fn(&mut Window, &mut Context<Picker<Self>>) -> Option<AnyElement> + 'static>,
     hidden_entries: bool,
+    directories_only: bool,
     sort_mode: ProjectPanelSortMode,
 }
 
@@ -76,6 +77,7 @@ impl OpenPathDelegate {
             replace_prompt: Task::ready(()),
             render_footer: Arc::new(|_, _| None),
             hidden_entries: false,
+            directories_only: false,
             sort_mode,
         }
     }
@@ -92,6 +94,12 @@ impl OpenPathDelegate {
 
     pub fn show_hidden(mut self) -> Self {
         self.hidden_entries = true;
+        self
+    }
+
+    /// Lists only folders, for prompts that pick a project folder.
+    pub fn directories_only(mut self) -> Self {
+        self.directories_only = true;
         self
     }
     fn get_entry(&self, selected_match_index: usize) -> Option<CandidateInfo> {
@@ -322,6 +330,7 @@ impl PickerDelegate for OpenPathDelegate {
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = self.cancel_flag.clone();
         let hidden_entries = self.hidden_entries;
+        let directories_only = self.directories_only;
         let parent_path_is_root = self.prompt_root == dir;
         let current_dir = self.current_dir();
         let sort_mode = self.sort_mode;
@@ -418,6 +427,9 @@ impl PickerDelegate for OpenPathDelegate {
 
             if !hidden_entries {
                 new_entries.retain(|entry| !entry.path.string.starts_with('.'));
+            }
+            if directories_only {
+                new_entries.retain(|entry| entry.is_dir);
             }
 
             let max_id = new_entries
@@ -659,7 +671,24 @@ impl PickerDelegate for OpenPathDelegate {
         )
     }
 
-    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+    fn confirm(
+        &mut self,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        // The secondary confirm opens the folder being listed, whatever row is
+        // selected; the footer button in the remote folder picker uses it.
+        if secondary
+            && self.directories_only
+            && let DirectoryState::List { parent_path, .. } = &self.directory_state
+        {
+            let listed = self.lister.resolve_tilde(parent_path, cx).into_owned();
+            if let Some(tx) = self.tx.take() {
+                tx.send(Some(vec![PathBuf::from(listed)])).ok();
+            }
+            return;
+        }
         let Some(candidate) = self.get_entry(self.selected_index) else {
             return;
         };

@@ -2,7 +2,7 @@ use alacritty_terminal::{
     Term,
     event::EventListener,
     grid::Dimensions,
-    index::{Boundary, Column, Direction as AlacDirection, Point as AlacPoint},
+    index::{Boundary, Column, Direction as AlacDirection, Line, Point as AlacPoint},
     term::{
         cell::Flags,
         search::{Match, RegexIter, RegexSearch},
@@ -19,7 +19,7 @@ use util::paths::{PathStyle, UrlExt};
 
 use crate::Range;
 
-const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://|zed://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`']+"#;
+const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://|zed://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}\u{2000}-\u{206F}\u{3000}-\u{303F}\u{FF00}-\u{FF0F}\u{FF1A}-\u{FF20}\u{FF3B}-\u{FF40}\u{FF5B}-\u{FF65}<>"\s{-}\^⟨⟩`']+"#;
 const WIDE_CHAR_SPACERS: Flags =
     Flags::from_bits(Flags::LEADING_WIDE_CHAR_SPACER.bits() | Flags::WIDE_CHAR_SPACER.bits())
         .unwrap();
@@ -35,6 +35,8 @@ pub(crate) struct HyperlinkMatch {
     pub(crate) text: String,
     pub(crate) is_url: bool,
     pub(crate) range: Range,
+    /// Pieces of a path `text` to try in turn when it is not a file.
+    pub(crate) shorter_paths: Vec<(String, Range)>,
 }
 
 impl From<(String, bool, Match)> for HyperlinkMatch {
@@ -43,6 +45,7 @@ impl From<(String, bool, Match)> for HyperlinkMatch {
             text,
             is_url,
             range: Range::from_alacritty(range),
+            shorter_paths: Vec::new(),
         }
     }
 }
@@ -120,7 +123,40 @@ pub(crate) fn find_from_grid_point<T: EventListener>(
         let url = url.uri().to_owned();
         let url_match = min_index..=max_index;
 
-        Some((url, true, url_match))
+        Some((url, true, url_match, Vec::new()))
+    } else if let Some((text, text_match, mut shorter_paths)) = hard_wrapped_path(
+        term,
+        point,
+        &regex_searches.path_hyperlink_regexes,
+        regex_searches.path_hyperlink_timeout,
+    ) {
+        // A broken URL comes back whole from the path regexes, along with any
+        // text it runs into.
+        if text.contains("://") {
+            let (text, text_match) = shorter_paths
+                .into_iter()
+                .next()
+                .unwrap_or((text, text_match));
+            let is_url = text.contains("://");
+            Some((text, is_url, text_match, Vec::new()))
+        } else {
+            // Rows that only look like one broken path, such as a list of
+            // paths where one reaches the right edge, still hold a path each.
+            let (line_start, line_end) =
+                (term.line_search_left(point), term.line_search_right(point));
+            if let Some((path, path_match, _)) = path_match(
+                term,
+                line_start,
+                line_end,
+                point,
+                &regex_searches.path_hyperlink_regexes,
+                regex_searches.path_hyperlink_timeout,
+            ) && path != text
+            {
+                shorter_paths.push((path, path_match));
+            }
+            Some((text, false, text_match, shorter_paths))
+        }
     } else {
         let (line_start, line_end) = (term.line_search_left(point), term.line_search_right(point));
         let url_match = regex_searches.url_regex.as_mut().and_then(|url_regex| {
@@ -133,17 +169,17 @@ pub(crate) fn find_from_grid_point<T: EventListener>(
         });
 
         if let Some((url, url_match)) = url_match {
-            Some((url, true, url_match))
+            Some((url, true, url_match, Vec::new()))
         } else {
             path_match(
-                &term,
+                term,
                 line_start,
                 line_end,
                 point,
-                &mut regex_searches.path_hyperlink_regexes,
+                &regex_searches.path_hyperlink_regexes,
                 regex_searches.path_hyperlink_timeout,
             )
-            .map(|(path, path_match)| (path, false, path_match))
+            .map(|(path, path_match, shorter_paths)| (path, false, path_match, shorter_paths))
         }
     };
 
@@ -151,16 +187,21 @@ pub(crate) fn find_from_grid_point<T: EventListener>(
 }
 
 fn normalize_found_word(
-    found_word: (String, bool, Match),
+    found_word: (String, bool, Match, Vec<(String, Match)>),
     path_style: PathStyle,
 ) -> HyperlinkMatch {
-    let (maybe_url_or_path, is_url, word_match) = found_word;
-    normalize_hyperlink_match(
+    let (maybe_url_or_path, is_url, word_match, shorter_paths) = found_word;
+    let mut hyperlink = normalize_hyperlink_match(
         maybe_url_or_path,
         is_url,
         Range::from_alacritty(word_match),
         path_style,
-    )
+    );
+    hyperlink.shorter_paths = shorter_paths
+        .into_iter()
+        .map(|(path, path_match)| (path, Range::from_alacritty(path_match)))
+        .collect();
+    hyperlink
 }
 
 fn normalize_hyperlink_match(
@@ -182,6 +223,7 @@ fn normalize_hyperlink_match(
                         text: path.to_string_lossy().into_owned(),
                         is_url: false,
                         range,
+                        shorter_paths: Vec::new(),
                     };
                 } else if let Some(path) = try_osc8_url_to_path(url)
                     && path_style.is_posix()
@@ -190,6 +232,7 @@ fn normalize_hyperlink_match(
                         text: path,
                         is_url: false,
                         range,
+                        shorter_paths: Vec::new(),
                     };
                 }
             }
@@ -201,12 +244,14 @@ fn normalize_hyperlink_match(
                 text: path.to_string(),
                 is_url: false,
                 range,
+                shorter_paths: Vec::new(),
             }
         } else {
             HyperlinkMatch {
                 text: maybe_url_or_path,
                 is_url: true,
                 range,
+                shorter_paths: Vec::new(),
             }
         }
     } else {
@@ -214,6 +259,7 @@ fn normalize_hyperlink_match(
             text: maybe_url_or_path,
             is_url: false,
             range,
+            shorter_paths: Vec::new(),
         }
     }
 }
@@ -317,21 +363,15 @@ fn path_match<T>(
     line_start: AlacPoint,
     line_end: AlacPoint,
     hovered: AlacPoint,
-    path_hyperlink_regexes: &mut Vec<Regex>,
+    path_hyperlink_regexes: &[Regex],
     path_hyperlink_timeout: Duration,
-) -> Option<(String, Match)> {
+) -> Option<(String, Match, Vec<(String, Match)>)> {
     if path_hyperlink_regexes.is_empty() || path_hyperlink_timeout.as_millis() == 0 {
         return None;
     }
     debug_assert!(line_start <= hovered);
     debug_assert!(line_end >= hovered);
     let search_start_time = Instant::now();
-
-    let timed_out = || {
-        let elapsed_time = Instant::now().saturating_duration_since(search_start_time);
-        (elapsed_time > path_hyperlink_timeout)
-            .then_some((elapsed_time.as_millis(), path_hyperlink_timeout.as_millis()))
-    };
 
     // This used to be: `let line = term.bounds_to_string(line_start, line_end)`, however, that
     // api compresses tab characters into a single space, whereas we require a cell accurate
@@ -356,8 +396,9 @@ fn path_match<T>(
 
         if !cell.flags.intersects(WIDE_CHAR_SPACERS) {
             prev_len = line.len();
+            // Claude Code puts a no-break space between `⎿` and the output.
             match cell.c {
-                ' ' | '\t' => line.push(' '),
+                ' ' | '\t' | '\u{a0}' => line.push(' '),
                 c => line.push(c),
             }
         }
@@ -372,59 +413,72 @@ fn path_match<T>(
     if line.len() <= hovered_point_byte_offset {
         return None;
     }
-    let found_from_range = |path_range: StdRange<usize>,
-                            link_range: StdRange<usize>,
-                            position: Option<(u32, Option<u32>)>| {
-        let advance_point_by_str = |mut point: AlacPoint, s: &str| {
-            for _ in s.chars() {
-                point = term
-                    .expand_wide(point, AlacDirection::Right)
-                    .add(term, Boundary::Grid, 1);
-            }
+    let advance_point_by_str = |mut point: AlacPoint, s: &str| {
+        for _ in s.chars() {
+            point = term
+                .expand_wide(point, AlacDirection::Right)
+                .add(term, Boundary::Grid, 1);
+        }
 
-            // There does not appear to be an alacritty api that is
-            // "move to start of current wide char", so we have to do it ourselves.
-            let flags = term.grid().index(point).flags;
-            if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
-                AlacPoint::new(point.line + 1, Column(0))
-            } else if flags.contains(Flags::WIDE_CHAR_SPACER) {
-                AlacPoint::new(point.line, point.column - 1)
-            } else {
-                point
-            }
-        };
+        // There does not appear to be an alacritty api that is
+        // "move to start of current wide char", so we have to do it ourselves.
+        let flags = term.grid().index(point).flags;
+        if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            AlacPoint::new(point.line + 1, Column(0))
+        } else if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            AlacPoint::new(point.line, point.column - 1)
+        } else {
+            point
+        }
+    };
 
-        let link_start = advance_point_by_str(line_start, &line[..link_range.start]);
-        let link_end = advance_point_by_str(link_start, &line[link_range]);
-        let link_match = link_start
-            ..=term
-                .expand_wide(link_end, AlacDirection::Left)
-                .sub(term, Boundary::Grid, 1);
+    match_path_regexes(
+        line,
+        hovered_point_byte_offset,
+        path_hyperlink_regexes,
+        path_hyperlink_timeout,
+        search_start_time,
+        |link_range| {
+            let link_start = advance_point_by_str(line_start, &line[..link_range.start]);
+            let link_end = advance_point_by_str(link_start, &line[link_range]);
+            let link_match = link_start
+                ..=term
+                    .expand_wide(link_end, AlacDirection::Left)
+                    .sub(term, Boundary::Grid, 1);
+            link_match.contains(&hovered).then_some(link_match)
+        },
+    )
+}
 
-        (
-            {
-                let mut path = line[path_range].to_string();
-                position.inspect(|(line, column)| {
-                    path += &format!(":{line}");
-                    column.inspect(|column| path += &format!(":{column}"));
-                });
-                path
-            },
-            link_match,
-        )
+/// Runs the path regexes over `line`. For the first match whose clickable text
+/// holds byte `hovered` and that `to_match` places in the grid, returns the path
+/// with any line and column, and the pieces of it from [`path_pieces`].
+/// Processing stops at the first regex that matches the line at all.
+fn match_path_regexes(
+    line: &str,
+    hovered: usize,
+    path_hyperlink_regexes: &[Regex],
+    path_hyperlink_timeout: Duration,
+    search_start_time: Instant,
+    to_match: impl Fn(StdRange<usize>) -> Option<Match>,
+) -> Option<(String, Match, Vec<(String, Match)>)> {
+    let timed_out = || {
+        let elapsed_time = Instant::now().saturating_duration_since(search_start_time);
+        (elapsed_time > path_hyperlink_timeout)
+            .then_some((elapsed_time.as_millis(), path_hyperlink_timeout.as_millis()))
     };
 
     for regex in path_hyperlink_regexes {
         let mut path_found = false;
 
-        for (line_start_offset, captures) in regex
-            .captures_iter(&line)
-            .map(|captures| (0usize, captures))
-        {
+        for captures in regex.captures_iter(line) {
             path_found = true;
-            let match_range = captures.get(0).unwrap().range();
+            let Some(whole_match) = captures.get(0) else {
+                continue;
+            };
+            let match_range = whole_match.range();
             let (mut path_range, line_column) = if let Some(path) = captures.name("path") {
-                let parse = |name: &str| {
+                let parse = |name: &str| -> Option<u32> {
                     captures
                         .name(name)
                         .and_then(|capture| capture.as_str().parse().ok())
@@ -441,11 +495,6 @@ fn path_match<T>(
                 .name("link")
                 .map_or_else(|| match_range.clone(), |link| link.range());
 
-            path_range.start += line_start_offset;
-            path_range.end += line_start_offset;
-            link_range.start += line_start_offset;
-            link_range.end += line_start_offset;
-
             // Strip prefix up to the first unbalanced `(` in the matched path.
             // This handles delimiter parens like `Update(.claude/SKILL.md)` while
             // preserving balanced parens in filenames like `file(copy).txt`.
@@ -456,14 +505,32 @@ fn path_match<T>(
                 link_range.start = link_range.start.max(path_range.start);
             }
 
-            if !link_range.contains(&hovered_point_byte_offset) {
+            if !link_range.contains(&hovered) {
                 // No match, just skip.
                 continue;
             }
-            let found = found_from_range(path_range, link_range, line_column);
-
-            if found.1.contains(&hovered) {
-                return Some(found);
+            if let Some(link_match) = to_match(link_range.clone()) {
+                // A line and column found apart from the path would not fit a piece of it.
+                let pieces = if path_range == link_range && line_column.is_none() {
+                    path_pieces(&line[path_range.clone()], hovered - path_range.start)
+                        .into_iter()
+                        .filter_map(|piece| {
+                            let piece =
+                                path_range.start + piece.start..path_range.start + piece.end;
+                            Some((line[piece.clone()].to_string(), to_match(piece)?))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut path = line[path_range].to_string();
+                if let Some((line, column)) = line_column {
+                    path += &format!(":{line}");
+                    if let Some(column) = column {
+                        path += &format!(":{column}");
+                    }
+                }
+                return Some((path, link_match, pieces));
             }
         }
 
@@ -479,6 +546,278 @@ fn path_match<T>(
     }
 
     None
+}
+
+/// The most pieces of a word tried as paths. Each one is a file system lookup,
+/// and a round trip in remote projects.
+const MAX_PATH_PIECES: usize = 10;
+
+/// Punctuation that Chinese and Japanese text puts right after a word, with no
+/// space before it, such as `，` `。` `、` `：` `「` `“`.
+fn is_cjk_punctuation(character: char) -> bool {
+    matches!(
+        character,
+        '\u{2000}'..='\u{206F}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{FF00}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+    )
+}
+
+/// Pieces of `word` that hold byte `hovered` and may be the path in it, longest
+/// first, to try when the whole word is not a file. Chinese and Japanese text
+/// has no spaces, so a path runs straight into the sentence around it, as in
+/// `见 a.png，然后`. Paths seldom hold CJK punctuation, so the word is cut there
+/// first, then where ASCII text meets other text. A URL may hold non-ASCII
+/// letters, so it is only cut at punctuation.
+fn path_pieces(word: &str, hovered: usize) -> Vec<StdRange<usize>> {
+    let characters = word.char_indices().collect::<Vec<_>>();
+    let Some(hovered) = characters.iter().rposition(|(start, _)| *start <= hovered) else {
+        return Vec::new();
+    };
+    let is_punctuation = |index: usize| is_cjk_punctuation(characters[index].1);
+    let is_ascii = |index: usize| characters[index].1.is_ascii();
+    if is_punctuation(hovered) {
+        return Vec::new();
+    }
+    let first = (0..hovered)
+        .rev()
+        .find(|&index| is_punctuation(index))
+        .map_or(0, |index| index + 1);
+    let end = (hovered..characters.len())
+        .find(|&index| is_punctuation(index))
+        .unwrap_or(characters.len());
+    let mut pieces = vec![(first, end)];
+    if !word.contains("://") {
+        let starts = (first + 1..=hovered).filter(|&index| !is_ascii(index - 1) && is_ascii(index));
+        // A piece ending in `/` would open the folder of the file meant.
+        let ends = (hovered + 1..end).filter(|&index| {
+            is_ascii(index - 1) && characters[index - 1].1 != '/' && !is_ascii(index)
+        });
+        let ends = std::iter::once(end).chain(ends).collect::<Vec<_>>();
+        pieces = std::iter::once(first)
+            .chain(starts)
+            .flat_map(|start| ends.iter().map(move |&end| (start, end)))
+            .collect();
+        pieces.sort_by_key(|&(start, end)| (std::cmp::Reverse(end - start), start));
+    }
+    pieces.retain(|&piece| piece != (0, characters.len()));
+    pieces.truncate(MAX_PATH_PIECES);
+    let byte = |index: usize| {
+        characters
+            .get(index)
+            .map_or(word.len(), |(start, _)| *start)
+    };
+    pieces
+        .into_iter()
+        .map(|(start, end)| byte(start)..byte(end))
+        .collect()
+}
+
+/// Programs that lay out their own text, such as Claude Code, break a path that
+/// is longer than a row with a newline and indent the rest, so the terminal
+/// holds it as separate lines. When `point` is on such a path, this puts its
+/// rows back together. A path that runs to the right edge goes on at the first
+/// character of the next row if that row is indented, and an indented row with
+/// nothing else before the hovered text goes on from a path that ran to the
+/// right edge of the row above. Only words longer than a row get broken, so a
+/// shorter result means two words that were wrapped apart.
+fn hard_wrapped_path<T>(
+    term: &Term<T>,
+    point: AlacPoint,
+    path_hyperlink_regexes: &[Regex],
+    path_hyperlink_timeout: Duration,
+) -> Option<(String, Match, Vec<(String, Match)>)> {
+    const MAX_ROWS: i32 = 10;
+    if path_hyperlink_regexes.is_empty() || path_hyperlink_timeout.as_millis() == 0 {
+        return None;
+    }
+    let search_start_time = Instant::now();
+    let grid = term.grid();
+    let columns = grid.columns();
+    let at = |line: Line, column: usize| AlacPoint::new(line, Column(column));
+    let in_word = |point: AlacPoint| {
+        let cell = &grid[point];
+        cell.flags.intersects(WIDE_CHAR_SPACERS) || !matches!(cell.c, ' ' | '\t' | '\u{a0}')
+    };
+    let cells = |line: Line, start: usize, end: usize| -> Vec<(char, AlacPoint)> {
+        (start..=end)
+            .map(|column| at(line, column))
+            .filter(|point| !grid[*point].flags.intersects(WIDE_CHAR_SPACERS))
+            .map(|point| (grid[point].c, point))
+            .collect()
+    };
+    // Rows the terminal wrapped itself; the regular search already follows those.
+    let soft_wrapped = |line: Line| {
+        let wraps = |line: Line| {
+            grid[line][Column(columns - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        wraps(line) || (line > grid.topmost_line() && wraps(Line(line.0 - 1)))
+    };
+    // Claude Code leaves five columns free at the right of tool output, which
+    // it indents by five, and at most one elsewhere.
+    let right_margin = |indent: usize| if indent >= 5 { 5 } else { 1 };
+    // The first and last column of the last word of `line`, when that word
+    // ends at the right edge, for a continuation indented by `indent`.
+    let edge_word = |line: Line, indent: usize| -> Option<(usize, usize)> {
+        if soft_wrapped(line) {
+            return None;
+        }
+        let end = (0..columns)
+            .rev()
+            .find(|&column| in_word(at(line, column)))?;
+        if end + 1 + right_margin(indent) < columns {
+            return None;
+        }
+        let start = (0..=end)
+            .rev()
+            .take_while(|&column| in_word(at(line, column)))
+            .last()?;
+        Some((start, end))
+    };
+    // Shell separators end a word rather than continue a path, and a row
+    // that starts a URL of its own doesn't continue the one above it.
+    let separates = |left: &[(char, AlacPoint)], right: &[(char, AlacPoint)]| {
+        let separator = |cell: Option<&(char, AlacPoint)>| {
+            cell.is_some_and(|(c, _)| matches!(c, ';' | '&' | '|'))
+        };
+        let right = right.iter().map(|(c, _)| *c).collect::<String>();
+        // The schemes of `URL_REGEX`; a piece of one, such as `ttps://`
+        // after a break inside a query, still continues the row above.
+        let starts_url = [
+            "https://",
+            "http://",
+            "file://",
+            "zed://",
+            "git://",
+            "ftp://",
+            "gemini://",
+            "gopher://",
+        ]
+        .iter()
+        .any(|scheme| right.starts_with(scheme));
+        separator(left.last()) || right.starts_with([';', '&', '|']) || starts_url
+    };
+
+    let point = if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        at(point.line, point.column.0.saturating_sub(1))
+    } else {
+        point
+    };
+    if !in_word(point) || soft_wrapped(point.line) {
+        return None;
+    }
+    let line = point.line;
+    let start = (0..=point.column.0)
+        .rev()
+        .take_while(|&column| in_word(at(line, column)))
+        .last()?;
+    let end = (point.column.0..columns)
+        .take_while(|&column| in_word(at(line, column)))
+        .last()?;
+    let mut text = cells(line, start, end);
+    let mut joined = false;
+    let mut indent = start;
+    // Every piece of a broken path but the last ends at the same column.
+    let mut edge = None;
+
+    let (mut first_line, mut first_start) = (line, start);
+    while first_line > grid.topmost_line() && first_line.0 > line.0 - MAX_ROWS {
+        let indented =
+            first_start > 0 && (0..first_start).all(|column| !in_word(at(first_line, column)));
+        if !indented {
+            break;
+        }
+        let previous = Line(first_line.0 - 1);
+        let Some((previous_start, previous_end)) = edge_word(previous, first_start)
+            .filter(|(_, end)| edge.is_none_or(|edge| edge == *end))
+        else {
+            break;
+        };
+        let previous_text = cells(previous, previous_start, previous_end);
+        let has_separator = previous_text.iter().any(|(c, _)| matches!(c, '/' | '\\'));
+        if !has_separator || separates(&previous_text, &text) {
+            break;
+        }
+        edge = Some(previous_end);
+        text.splice(0..0, previous_text);
+        indent = indent.min(first_start);
+        (first_line, first_start) = (previous, previous_start);
+        joined = true;
+    }
+
+    let (mut last_line, mut last_end) = (line, end);
+    while last_line < grid.bottommost_line() && last_line.0 < line.0 + MAX_ROWS {
+        let next = Line(last_line.0 + 1);
+        if soft_wrapped(next) {
+            break;
+        }
+        let Some(next_start) = (0..columns)
+            .find(|&column| in_word(at(next, column)))
+            .filter(|&start| start > 0)
+        else {
+            break;
+        };
+        if edge_word(last_line, next_start).map(|(_, end)| end) != Some(last_end)
+            || edge.is_some_and(|edge| edge != last_end)
+        {
+            break;
+        }
+        let next_end = (next_start..columns)
+            .take_while(|&column| in_word(at(next, column)))
+            .last()?;
+        let next_text = cells(next, next_start, next_end);
+        if separates(&text, &next_text) {
+            break;
+        }
+        edge = Some(last_end);
+        text.extend(next_text);
+        indent = indent.min(next_start);
+        (last_line, last_end) = (next, next_end);
+        joined = true;
+    }
+
+    // Chinese and Japanese characters take two columns each.
+    let width: usize = text
+        .iter()
+        .map(|(_, cell)| {
+            if grid[*cell].flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            }
+        })
+        .sum();
+    if !joined || width + indent + right_margin(indent) <= columns {
+        return None;
+    }
+    let mut line_text = String::new();
+    let mut char_starts = Vec::with_capacity(text.len());
+    for (c, _) in &text {
+        char_starts.push(line_text.len());
+        line_text.push(*c);
+    }
+    let hovered_index = text.iter().position(|(_, cell)| *cell == point)?;
+    match_path_regexes(
+        &line_text,
+        char_starts[hovered_index],
+        path_hyperlink_regexes,
+        path_hyperlink_timeout,
+        search_start_time,
+        |link_range| {
+            let first = char_starts.binary_search(&link_range.start).ok()?;
+            let last = char_starts
+                .partition_point(|&start| start < link_range.end)
+                .checked_sub(1)?;
+            let (_, start) = text.get(first)?;
+            let (_, end) = text.get(last)?;
+            Some(*start..=term.expand_wide(*end, AlacDirection::Right))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -536,6 +875,304 @@ mod tests {
             assert_eq!(captures.name("line").map(|capture| capture.as_str()), line);
         }
         Ok(())
+    }
+
+    /// A terminal holding `rows`, each ended by a newline the way programs
+    /// that lay out their own text end them.
+    fn term_with_rows(rows: &[&str], columns: usize) -> Term<VoidListener> {
+        let mut term = Term::new(
+            Config::default(),
+            &TermSize::new(columns, rows.len() + 2),
+            VoidListener,
+        );
+        for (ix, row) in rows.iter().enumerate() {
+            if ix > 0 {
+                term.carriage_return();
+                term.linefeed();
+            }
+            for c in row.chars() {
+                term.input(c);
+            }
+        }
+        term
+    }
+
+    fn hyperlink_at(term: &Term<VoidListener>, line: i32, column: usize) -> Option<HyperlinkMatch> {
+        let content = settings::parse_json_with_comments(&settings::default_settings()).unwrap();
+        let settings = TerminalSettings::from_settings(&content);
+        let mut searches =
+            RegexSearches::new(&settings.path_hyperlink_regexes, Duration::from_secs(1));
+        find_from_grid_point(
+            term,
+            AlacPoint::new(Line(line), Column(column)),
+            &mut searches,
+            PathStyle::local(),
+        )
+    }
+
+    #[test]
+    fn test_path_pieces_in_chinese_text() {
+        let first_piece = |word: &str, hovered: &str| {
+            let hovered = word.find(hovered).unwrap();
+            path_pieces(word, hovered)
+                .first()
+                .map(|piece| word[piece.clone()].to_string())
+        };
+        let examples = [
+            (
+                "/tmp/ui-mockups/compare.png，一共四行：现状、A、B、C；比如",
+                "compare",
+                "/tmp/ui-mockups/compare.png",
+            ),
+            ("compare.png是对比图", "compare", "compare.png"),
+            ("~/文档/报告.pdf是我写的", "pdf", "~/文档/报告.pdf"),
+            ("~/文档/报告.pdf是我写的", "报告", "~/文档/报告.pdf"),
+            ("PDF：~/a.pdf", "a.pdf", "~/a.pdf"),
+            (
+                "写好了：proposal/20261006-sample-project/3303.md",
+                "proposal",
+                "proposal/20261006-sample-project/3303.md",
+            ),
+            ("（见/tmp/a.png）", "a.png", "见/tmp/a.png"),
+            ("http://exa.com/中文，把", "exa", "http://exa.com/中文"),
+        ];
+        for (word, hovered, expected) in examples {
+            assert_eq!(
+                first_piece(word, hovered).as_deref(),
+                Some(expected),
+                "{word} hovered at {hovered}"
+            );
+        }
+
+        let pieces = |word: &str, hovered: &str| {
+            let hovered = word.find(hovered).unwrap();
+            path_pieces(word, hovered)
+                .into_iter()
+                .map(|piece| word[piece].to_string())
+                .collect::<Vec<_>>()
+        };
+        // The text after a path is not a piece of it.
+        assert_eq!(pieces("a.png，一共四行", "一共"), ["一共四行"]);
+        assert!(pieces("a.png，一共四行", "，").is_empty());
+        // A piece does not end at `/`, nor cut a URL where it meets other letters.
+        assert!(!pieces("~/文档.pdf是", "~").contains(&"~/".to_string()));
+        assert!(pieces("http://exa.com/中文", "exa").is_empty());
+        assert_eq!(pieces("见/tmp/a.png", "a.png"), ["/tmp/a.png"]);
+        assert!(pieces("/tmp/a.png", "a.png").is_empty());
+    }
+
+    #[test]
+    fn test_hyperlinks_in_chinese_text() {
+        // Columns: `对比图在 ` takes 9, then the path takes 27 and `，` two.
+        let term = term_with_rows(
+            &[
+                "对比图在 /tmp/ui-mockups/compare.png，一共四行：现状、A、B、C；比如 http://localhost:6013/b.html?state=work，把 state",
+            ],
+            120,
+        );
+        let hyperlink = hyperlink_at(&term, 0, 28).unwrap();
+        assert!(!hyperlink.is_url);
+        assert_eq!(
+            hyperlink.shorter_paths.first(),
+            Some(&(
+                "/tmp/ui-mockups/compare.png".to_string(),
+                Range::from_alacritty(
+                    AlacPoint::new(Line(0), Column(9))..=AlacPoint::new(Line(0), Column(35))
+                )
+            ))
+        );
+
+        let hyperlink = hyperlink_at(&term, 0, 70).unwrap();
+        assert!(hyperlink.is_url);
+        assert_eq!(hyperlink.text, "http://localhost:6013/b.html?state=work");
+
+        // Claude Code breaks a path longer than a row, and the text after it
+        // goes on with the last piece.
+        let term = term_with_rows(&["  见 /work/aaaa/bbbb/c", "  ccc/dddd/file.md，看"], 22);
+        let hyperlink = hyperlink_at(&term, 1, 5).unwrap();
+        assert_eq!(hyperlink.text, "/work/aaaa/bbbb/cccc/dddd/file.md，看");
+        assert_eq!(
+            hyperlink.shorter_paths.first(),
+            Some(&(
+                "/work/aaaa/bbbb/cccc/dddd/file.md".to_string(),
+                Range::from_alacritty(
+                    AlacPoint::new(Line(0), Column(5))..=AlacPoint::new(Line(1), Column(17))
+                )
+            ))
+        );
+
+        // A relative path after `：`, broken over rows the way Claude Code
+        // breaks it, with one column left free.
+        let path = "proposal/20261006-sample-project/sample-project-3303-resource-check-dot-segments/sample-project-3303-resource-check-dot-segments.md";
+        let prefix = "  #3303 的 md 写好了：";
+        let (columns, prefix_columns) = (50, 22);
+        let (first_row, mut rest) = path.split_at(columns - 1 - prefix_columns);
+        let mut rows = vec![format!("{prefix}{first_row}")];
+        while !rest.is_empty() {
+            let (row, remaining) = rest.split_at(rest.len().min(columns - 3));
+            rows.push(format!("  {row}"));
+            rest = remaining;
+        }
+        let rows = rows.iter().map(String::as_str).collect::<Vec<_>>();
+        let term = term_with_rows(&rows, columns);
+        let last_line = rows.len() as i32 - 1;
+        let last_column = rows[rows.len() - 1].len() - 1;
+        for (line, column) in [(0, prefix_columns + 1), (last_line, 3)] {
+            let hyperlink = hyperlink_at(&term, line, column).unwrap();
+            assert_eq!(
+                hyperlink.shorter_paths.first(),
+                Some(&(
+                    path.to_string(),
+                    Range::from_alacritty(
+                        AlacPoint::new(Line(0), Column(prefix_columns))
+                            ..=AlacPoint::new(Line(last_line), Column(last_column))
+                    )
+                )),
+                "hovering {line}:{column}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_path_broken_across_rows_like_claude_code() {
+        let term = term_with_rows(
+            &["❯ /work/aaaa/bbbb/c", "  ccc/dddd/file.md", "  more text"],
+            20,
+        );
+        let expected_range = Range::from_alacritty(
+            AlacPoint::new(Line(0), Column(2))..=AlacPoint::new(Line(1), Column(17)),
+        );
+        for (line, column) in [(0, 5), (0, 18), (1, 2), (1, 10)] {
+            let hyperlink = hyperlink_at(&term, line, column);
+            assert_eq!(
+                hyperlink.as_ref().map(|hyperlink| hyperlink.text.as_str()),
+                Some("/work/aaaa/bbbb/cccc/dddd/file.md"),
+                "hovering {line}:{column}"
+            );
+            assert_eq!(
+                hyperlink.map(|hyperlink| hyperlink.range),
+                Some(expected_range)
+            );
+        }
+
+        // Wide characters: the pieces fill the row though they have fewer
+        // characters than it has columns.
+        let term = term_with_rows(&["  /ab设计文档设计文", "  档/x.md"], 20);
+        assert_eq!(
+            hyperlink_at(&term, 1, 5).map(|hyperlink| hyperlink.text),
+            Some("/ab设计文档设计文档/x.md".to_string())
+        );
+
+        // A list of URLs where one reaches the right edge.
+        let term = term_with_rows(&["  https://a.test/ab", "  https://b.test/x"], 20);
+        for (line, url) in [(0, "https://a.test/ab"), (1, "https://b.test/x")] {
+            assert_eq!(
+                hyperlink_at(&term, line, 5).map(|hyperlink| hyperlink.text),
+                Some(url.to_string()),
+                "hovering row {line}"
+            );
+        }
+        // A URL in the query of a broken URL still continues it.
+        let term = term_with_rows(&["  https://a.test/?a", "  =https://b.test/x"], 20);
+        assert_eq!(
+            hyperlink_at(&term, 0, 5).map(|hyperlink| hyperlink.text),
+            Some("https://a.test/?a=https://b.test/x".to_string())
+        );
+        let term = term_with_rows(&["  https://a.test/?h", "  ttps://b.test/x"], 20);
+        assert_eq!(
+            hyperlink_at(&term, 0, 5).map(|hyperlink| hyperlink.text),
+            Some("https://a.test/?https://b.test/x".to_string())
+        );
+
+        // A broken URL opens as a URL.
+        let term = term_with_rows(&["  https://exa.com/aa", "  aa/page.html"], 20);
+        let hyperlink = hyperlink_at(&term, 0, 5);
+        assert_eq!(
+            hyperlink.as_ref().map(|hyperlink| hyperlink.text.as_str()),
+            Some("https://exa.com/aaaa/page.html")
+        );
+        assert_eq!(hyperlink.map(|hyperlink| hyperlink.is_url), Some(true));
+
+        // Tool output keeps five columns free at the right.
+        let term = term_with_rows(&["  ⎿  aaaa/bbbb/cccc/dddd/e", "     eee/file.md"], 30);
+        assert_eq!(
+            hyperlink_at(&term, 1, 7).map(|hyperlink| hyperlink.text),
+            Some("aaaa/bbbb/cccc/dddd/eeee/file.md".to_string())
+        );
+
+        let term = term_with_rows(
+            &[
+                "  /work/aaaa/bbbb/cc",
+                "  cc/dddd/eeee/ffff/",
+                "  file.md:12",
+                "after",
+            ],
+            20,
+        );
+        for line in 0..3 {
+            assert_eq!(
+                hyperlink_at(&term, line, 4).map(|hyperlink| hyperlink.text),
+                Some("/work/aaaa/bbbb/cccc/dddd/eeee/ffff/file.md:12".to_string()),
+                "hovering row {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rows_that_do_not_continue_a_path_stay_apart() {
+        // The path ends before the right edge.
+        let term = term_with_rows(&["❯ /work/a.md", "  more"], 20);
+        assert_eq!(
+            hyperlink_at(&term, 0, 4).map(|hyperlink| hyperlink.text),
+            Some("/work/a.md".to_string())
+        );
+        // A full row of text without a path above an indented file name.
+        let term = term_with_rows(&["prose runs to edge x", "  file.md"], 20);
+        assert_eq!(
+            hyperlink_at(&term, 1, 3).map(|hyperlink| hyperlink.text),
+            Some("file.md".to_string())
+        );
+        // Two words wrapped apart: together they would still fit on a row.
+        let term = term_with_rows(&[&format!("{:>39}", "see /work/abc.md"), "  and more"], 40);
+        assert_eq!(
+            hyperlink_at(&term, 0, 30).map(|hyperlink| hyperlink.text),
+            Some("/work/abc.md".to_string())
+        );
+        // A shell command that ends at the edge, and the next one.
+        let term = term_with_rows(&["      a/bbbbbbbbbbbbbbbbbbbbbbb;", "      ls more"], 30);
+        assert_eq!(
+            hyperlink_at(&term, 0, 10).map(|hyperlink| hyperlink.text),
+            Some("a/bbbbbbbbbbbbbbbbbbbbbbb".to_string())
+        );
+        // Lines of the same length a few columns short of the edge.
+        let term = term_with_rows(
+            &["  a/xxxxxxxxxxxxxxxxxxx.py", "  b/xxxxxxxxxxxxxxxxxxx.py"],
+            30,
+        );
+        assert_eq!(
+            hyperlink_at(&term, 0, 5).map(|hyperlink| hyperlink.text),
+            Some("a/xxxxxxxxxxxxxxxxxxx.py".to_string())
+        );
+        // A list of paths where one reaches the right edge: the joined text
+        // is tried first, and each row's own path after it.
+        let term = term_with_rows(&["  /work/aaaaaaaa.md", "  /work/b.md"], 20);
+        for (line, path) in [(0, "/work/aaaaaaaa.md"), (1, "/work/b.md")] {
+            let hyperlink = hyperlink_at(&term, line, 4).unwrap();
+            assert_eq!(
+                hyperlink
+                    .shorter_paths
+                    .last()
+                    .map(|(text, _)| text.as_str()),
+                Some(path),
+                "hovering row {line}"
+            );
+        }
+        // A row with more than indentation before the hovered text.
+        let term = term_with_rows(&["see /work/aaaa/bbbb", "x note.md"], 20);
+        assert_eq!(
+            hyperlink_at(&term, 1, 4).map(|hyperlink| hyperlink.text),
+            Some("note.md".to_string())
+        );
     }
 
     #[test]

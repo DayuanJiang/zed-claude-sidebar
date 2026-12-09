@@ -1098,6 +1098,7 @@ pub struct Editor {
     edit_prediction_settings: EditPredictionSettings,
     edit_predictions_hidden_for_vim_mode: bool,
     show_edit_predictions_override: Option<bool>,
+    show_tab_accept_marker: bool,
     show_completions_on_input_override: Option<bool>,
     menu_edit_predictions_policy: MenuEditPredictionsPolicy,
     edit_prediction_preview: EditPredictionPreview,
@@ -2492,6 +2493,7 @@ impl Editor {
             editor_actions: Rc::default(),
             edit_predictions_hidden_for_vim_mode: false,
             show_edit_predictions_override: None,
+            show_tab_accept_marker: true,
             show_completions_on_input_override: None,
             menu_edit_predictions_policy: MenuEditPredictionsPolicy::ByProvider,
             edit_prediction_settings: EditPredictionSettings::Disabled,
@@ -11547,7 +11549,23 @@ impl Editor {
         }
     }
 
-    fn disable_lsp_data(&mut self) {
+    /// Whether an edit prediction a provider marks with "Tab Accept" shows
+    /// that marker; without it the prediction shows as ghost text only, as
+    /// in a small editor where the marker would cover the text.
+    pub fn set_show_tab_accept_marker(&mut self, show: bool) {
+        self.show_tab_accept_marker = show;
+    }
+
+    /// The cursor goes to its next place at once instead of sliding there
+    /// (`cursor_animation`), as after a program replaced the text, where the
+    /// slide would sweep over it.
+    pub fn skip_cursor_animation(&mut self) {
+        self.cursor_animations.clear();
+    }
+
+    /// For an editor whose buffer no language server should see, such as
+    /// a message box that only uses the project for edit predictions.
+    pub fn disable_lsp_data(&mut self) {
         self.enable_lsp_data = false;
     }
 

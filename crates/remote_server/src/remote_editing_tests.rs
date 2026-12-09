@@ -3084,6 +3084,55 @@ async fn test_reconnect(cx: &mut TestAppContext, server_cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_a_network_change_reconnects_a_connection_that_stopped_answering(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({ "project1": { "README.md": "# project 1" } }))
+        .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let client = cx.read(|cx| project.read(cx).remote_client().unwrap());
+    let reconnects = Arc::new(AtomicUsize::new(0));
+    let _subscription = cx.update(|cx| {
+        let reconnects = reconnects.clone();
+        cx.subscribe(&client, move |_client, event, _cx| {
+            if matches!(event, RemoteClientEvent::Reconnected) {
+                reconnects.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+    };
+
+    client.update(cx, |client, cx| client.simulate_network_change(cx));
+    wait(cx);
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        0,
+        "a connection that answers stays after a network change"
+    );
+
+    cx.update(|cx| client.read(cx).simulate_hang(cx));
+    wait(cx);
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        0,
+        "without a network change, Zed waits for several missed heartbeats"
+    );
+
+    client.update(cx, |client, cx| client.simulate_network_change(cx));
+    wait(cx);
+    assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        client.read_with(cx, |client, _| client.connection_state()),
+        ConnectionState::Connected
+    );
+}
+
+#[gpui::test]
 async fn test_remote_root_rename(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs the tests of the Claude sidebar on the devbox. Extra arguments go to
+# `cargo test`, such as `-p terminal_view` or `-- test_name`.
+#
+# The user edits this tree over SSH all day, so the build runs at low
+# priority with 4 jobs. Test terminals start the login shell, whose
+# ~/.zshrc joins tmux when TMUX is unset; on 2026-10-15 that ended the
+# user's tmux sessions.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+# The user's ~/.local/bin/cc shadows the C compiler.
+export PATH="/usr/bin:$HOME/.cargo/bin:$PATH"
+
+tmux_server() { env -u TMUX tmux display -p '#{pid}' 2>/dev/null || true; }
+before=$(tmux_server)
+export TMUX=/tmp/no-tmux,0,0
+
+status=0
+nice -n 19 cargo test -j 4 -p claude_sidebar -p claude_sessions "$@" || status=$?
+
+after=$(tmux_server)
+if [[ "$before" != "$after" ]]; then
+    echo "error: the user's tmux server changed during the tests (pid '$before', now '$after')" >&2
+    exit 1
+fi
+exit "$status"

@@ -57,7 +57,7 @@ use std::{
     time::Instant,
 };
 use thiserror::Error;
-use util::{ResultExt, command::new_command};
+use util::ResultExt;
 
 #[derive(Subcommand)]
 pub enum Commands {
@@ -407,7 +407,8 @@ fn start_server(
     is_wsl_interop: bool,
 ) -> AnyProtoClient {
     // This is the server idle timeout. If no connection comes in this timeout, the server will shut down.
-    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    // Long enough for a laptop that slept overnight to come back to its project.
+    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded::<Envelope>();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded::<Envelope>();
@@ -910,6 +911,9 @@ pub(crate) fn execute_proxy(
                 .map_err(ExecuteProxyError::SpawnServer)?
         }
     };
+    if is_reconnecting {
+        end_previous_proxies(&identifier);
+    }
 
     let stdin_task = smol::spawn(async move {
         let stdin = smol::Unblock::new(std::io::stdin());
@@ -985,6 +989,38 @@ pub(crate) fn execute_proxy(
     }
 
     Ok(())
+}
+
+/// Ends the proxies that served this identifier before. The identifier
+/// belongs to one client, which connects again only after it gave up its
+/// connection. The server takes one proxy at a time, and an old proxy whose
+/// connection died on the client's side, as when the client's network went
+/// away, ends only once the host notices: on 2026-11-05 the new proxy waited
+/// 4 s after the client's Wi-Fi came back. Proxies are found by their command
+/// line, which also finds those started by an older build.
+fn end_previous_proxies(identifier: &str) {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    let own = sysinfo::Pid::from_u32(std::process::id());
+    for (pid, process) in system.processes() {
+        if *pid != own && is_proxy_for(process.cmd(), identifier) {
+            log::info!("ending the previous proxy with PID {pid}");
+            if !process.kill() {
+                log::warn!("couldn't end the previous proxy with PID {pid}");
+            }
+        }
+    }
+}
+
+fn is_proxy_for(command: &[std::ffi::OsString], identifier: &str) -> bool {
+    command.iter().any(|argument| argument == "proxy")
+        && command
+            .windows(2)
+            .any(|pair| pair[0] == "--identifier" && pair[1] == identifier)
 }
 
 fn kill_running_server(pid: u32, paths: &ServerPaths) -> Result<(), ExecuteProxyError> {
@@ -1105,7 +1141,7 @@ fn spawn_server_windows(binary_name: &Path, paths: &ServerPaths) -> Result<(), S
 
 #[cfg(not(windows))]
 fn spawn_server_normal(binary_name: &Path, paths: &ServerPaths) -> Result<(), SpawnServerError> {
-    let mut server_process = new_command(binary_name);
+    let mut server_process = util::command::new_command(binary_name);
     server_process
         .stdin(util::command::Stdio::null())
         .stdout(util::command::Stdio::null())
@@ -1137,12 +1173,11 @@ pub struct CheckPidError {
     pid: u32,
 }
 async fn check_server_running(pid: u32) -> std::io::Result<bool> {
-    new_command("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .output()
-        .await
-        .map(|output| output.status.success())
+    // `kill -0` does not exist on Windows, where the server always looked gone.
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::nothing()),
+    );
+    Ok(system.process(sysinfo::Pid::from_u32(pid)).is_some())
 }
 
 fn check_pid_file(path: &Path) -> Result<Option<u32>, CheckPidError> {
@@ -1373,6 +1408,60 @@ fn is_file_in_use(file_name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_is_told_apart_by_its_identifier() {
+        let command = |arguments: &[&str]| {
+            arguments
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        let proxy = command(&[
+            "/home/u/.zed_server/zed-remote-server-stable-1.2.3",
+            "proxy",
+            "--identifier",
+            "workspace-58-e694",
+            "--reconnect",
+        ]);
+        assert!(is_proxy_for(&proxy, "workspace-58-e694"));
+        assert!(!is_proxy_for(&proxy, "workspace-5-e694"));
+        assert!(!is_proxy_for(
+            &command(&["vim", "--identifier", "workspace-58-e694"]),
+            "workspace-58-e694"
+        ));
+    }
+
+    #[test]
+    fn a_reconnecting_proxy_ends_the_previous_one_of_its_identifier_only() {
+        // Identifiers no real client uses, as this ends matching processes.
+        let spawn = |identifier: &str| {
+            smol::process::Command::new("sh")
+                .args(["-c", "sleep 30; exit 0", "proxy", "--identifier", identifier])
+                .spawn()
+                .expect("spawn a stand-in proxy")
+        };
+        let mut previous = spawn("proxy-test-a-0000");
+        let mut other = spawn("proxy-test-b-0000");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        end_previous_proxies("proxy-test-a-0000");
+        assert!(
+            !smol::block_on(previous.status()).unwrap().success(),
+            "the previous proxy was ended"
+        );
+        assert!(
+            other.try_status().unwrap().is_none(),
+            "another identifier's proxy stays"
+        );
+        other.kill().ok();
+        smol::block_on(other.status()).ok();
+    }
+
+    #[test]
+    fn check_server_running_sees_live_processes_only() {
+        assert!(gpui::block_on(check_server_running(std::process::id())).unwrap());
+        assert!(!gpui::block_on(check_server_running(u32::MAX - 1)).unwrap());
+    }
 
     #[test]
     fn rotated_remote_log_path_uses_numbered_log_suffix() {

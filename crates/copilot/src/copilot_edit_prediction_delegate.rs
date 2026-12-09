@@ -127,6 +127,9 @@ impl EditPredictionDelegate for CopilotEditPredictionDelegate {
     }
 
     fn discard(&mut self, _reason: EditPredictionDiscardReason, _: &mut Context<Self>) {
+        // An answer still on its way would show after the discard, such as
+        // the text of a buffer just cleared.
+        self.pending_refresh = None;
         self.completion.take();
     }
 
@@ -169,11 +172,13 @@ impl EditPredictionDelegate for CopilotEditPredictionDelegate {
                             item: InlineCompletionItem {
                                 insert_text: completion.text.clone(),
                                 range: lsp::Range::new(
-                                    language::point_to_lsp(
+                                    crate::server_point(
                                         completion.range.start.to_point_utf16(&completion.snapshot),
+                                        completion.shift,
                                     ),
-                                    language::point_to_lsp(
+                                    crate::server_point(
                                         completion.range.end.to_point_utf16(&completion.snapshot),
+                                        completion.shift,
                                     ),
                                 ),
                                 command: completion.command.clone(),
@@ -694,6 +699,69 @@ mod tests {
             assert!(editor.has_active_edit_prediction());
             assert_eq!(editor.display_text(cx), "one\ntwo.foo()\nthree\n");
             assert_eq!(editor.text(cx), "one\n\nthree\n");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_copilot_answer_after_clearing_the_buffer(
+        executor: BackgroundExecutor,
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+
+        let (copilot, copilot_lsp) = Copilot::fake(cx);
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        let copilot_provider = cx.new(|_| CopilotEditPredictionDelegate::new(copilot));
+        cx.update_editor(|editor, window, cx| {
+            editor.set_edit_prediction_provider(
+                Some(copilot_provider),
+                EditPredictionRequestTrigger::EditorCreated,
+                window,
+                cx,
+            )
+        });
+
+        let (answer, answer_received) = futures::channel::oneshot::channel::<()>();
+        let answer_received = Arc::new(std::sync::Mutex::new(Some(answer_received)));
+        copilot_lsp.set_request_handler::<crate::request::NextEditSuggestions, _, _>(
+            move |_params, _cx| {
+                let answer_received = answer_received.lock().unwrap().take();
+                async move {
+                    if let Some(answer_received) = answer_received {
+                        answer_received.await.ok();
+                    }
+                    Ok(crate::request::NextEditSuggestionsResult {
+                        edits: vec![crate::request::NextEditSuggestion {
+                            text: "hello world".into(),
+                            range: lsp::Range::new(
+                                lsp::Position::new(0, 0),
+                                lsp::Position::new(0, 6),
+                            ),
+                            command: None,
+                            text_document: lsp::VersionedTextDocumentIdentifier {
+                                uri: Uri::from_file_path(path!("/root/dir/file.rs")).unwrap(),
+                                version: 0,
+                            },
+                        }],
+                    })
+                }
+            },
+        );
+
+        cx.set_state("helloˇ");
+        cx.simulate_keystroke(" ");
+        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.update_editor(|editor, window, cx| {
+            editor.select_all(&Default::default(), window, cx);
+            editor.backspace(&Default::default(), window, cx);
+        });
+        answer.send(()).unwrap();
+        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            assert_eq!(editor.text(cx), "");
+            assert!(!editor.has_active_edit_prediction());
+            assert_eq!(editor.display_text(cx), "");
         });
     }
 

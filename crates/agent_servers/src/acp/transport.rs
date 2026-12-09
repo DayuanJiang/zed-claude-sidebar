@@ -20,7 +20,7 @@ pub(super) struct StdioProcess {
     pub debug_log: AcpDebugLog,
 }
 
-pub(super) fn spawn_stdio(
+pub(super) async fn spawn_stdio(
     project: &Entity<Project>,
     command: AgentServerCommand,
     cx: &AsyncApp,
@@ -32,23 +32,27 @@ pub(super) fn spawn_stdio(
             .next()
             .cloned()
     });
-    let (path, arguments, environment) = project
-        .read_with(cx, |project, cx| {
-            project.remote_client().and_then(|client| {
-                let template = client
-                    .read(cx)
-                    .build_command(
-                        Some(command.path.display().to_string()),
-                        &command.args,
-                        &command.env.clone().into_iter().flatten().collect(),
-                        root_dir.as_ref().map(|path| path.display().to_string()),
-                        None,
-                        Interactive::No,
-                    )
-                    .log_err()?;
-                Some((template.program, template.args, template.env))
-            })
+    // On an SSH host the environment goes in a file there, which keeps the
+    // command line short (see `remote::host_files`).
+    let remote_command = project.read_with(cx, |project, cx| {
+        project.remote_client().map(|client| {
+            client.read(cx).build_command_through_files(
+                Some(command.path.display().to_string()),
+                &command.args,
+                &command.env.clone().into_iter().flatten().collect(),
+                root_dir.as_ref().map(|path| path.display().to_string()),
+                None,
+                Interactive::No,
+                cx,
+            )
         })
+    });
+    let remote_command = match remote_command {
+        Some(remote_command) => remote_command.await.log_err(),
+        None => None,
+    };
+    let (path, arguments, environment) = remote_command
+        .map(|template| (template.program, template.args, template.env))
         .unwrap_or_else(|| {
             (
                 command.path.display().to_string(),
@@ -174,6 +178,7 @@ mod tests {
                 stderr,
                 debug_log,
             } = spawn_stdio(&project, command.clone(), &cx.to_async())
+                .await
                 .expect("spawn fresh transport");
             let stderr_task = cx.background_executor.spawn(stderr);
             let params = serde_json::json!({ "attempt": attempt });

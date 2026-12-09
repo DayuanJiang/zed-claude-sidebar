@@ -288,9 +288,11 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
-        TextInputStateChange, canvas, div,
+        ParentElement as _, PlatformInputHandler, PlatformWindow as _, Render, Styled as _,
+        TestAppContext, TextInputAction, TextInputStateChange, canvas, div,
     };
+    use scheduler::Clock as _;
+    use std::time::Duration;
 
     #[gpui::test]
     fn text_input_configuration_and_focus_state_are_forwarded_on_change(cx: &mut TestAppContext) {
@@ -379,6 +381,78 @@ mod tests {
                 TextInputStateChange::FocusLost
             ]
         );
+    }
+
+    /// The keys an input method takes reach no key handler of the window:
+    /// what it composes or commits is the window's input. A window you
+    /// typed Chinese into for minutes counted as not used (found
+    /// 2026-11-19, a day after [`Window::last_input_at`] came).
+    #[gpui::test]
+    fn text_from_an_input_method_counts_as_input_to_the_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| ConfigurationTestView {
+            focus_handle: cx.focus_handle(),
+            configuration: TextInputConfiguration::default(),
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.test_window(window.into());
+        let window = AnyWindowHandle::from(window);
+        cx.update_window(window, |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let last_input_at = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.last_input_at())
+                .unwrap()
+        };
+        assert_eq!(last_input_at(cx), None);
+
+        // As a platform's window does for its input method: it takes the
+        // focused view's handler, calls it outside of any update of the
+        // window, and puts it back.
+        let mut from_input_method =
+            |cx: &mut TestAppContext, call: &dyn Fn(&mut PlatformInputHandler)| {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                let mut input_handler = test_window.take_input_handler().unwrap();
+                call(&mut input_handler);
+                test_window.set_input_handler(input_handler);
+                cx.executor().now()
+            };
+
+        // The first key of a word, which no key handler sees either.
+        let at = from_input_method(cx, &|handler| {
+            handler.replace_and_mark_text_in_range(None, "n", Some(1..1))
+        });
+        assert_eq!(last_input_at(cx), Some(at));
+        let at = from_input_method(cx, &|handler| {
+            handler.replace_and_mark_text_in_range(None, "ni", Some(2..2))
+        });
+        assert_eq!(last_input_at(cx), Some(at));
+        // Backspace inside the word, down to no letter.
+        let at = from_input_method(cx, &|handler| {
+            handler.replace_and_mark_text_in_range(None, "n", Some(1..1))
+        });
+        assert_eq!(last_input_at(cx), Some(at));
+        let at = from_input_method(cx, &|handler| {
+            handler.replace_and_mark_text_in_range(None, "", Some(0..0))
+        });
+        assert_eq!(last_input_at(cx), Some(at));
+        // The word you chose.
+        let at = from_input_method(cx, &|handler| handler.replace_text_in_range(None, "你"));
+        assert_eq!(last_input_at(cx), Some(at));
+
+        // The window keeps the time of day of it too, which goes on alone
+        // while the machine sleeps.
+        let clock = cx.dispatcher.scheduler().clock();
+        clock.set_utc_now(clock.utc_now() + Duration::from_secs(10 * 3600));
+        let at = from_input_method(cx, &|handler| handler.replace_text_in_range(None, "好"));
+        assert_eq!(last_input_at(cx), Some(at));
+        let last_input_time = cx
+            .update_window(window, |_, window, _| window.last_input_time())
+            .unwrap();
+        assert_eq!(last_input_time, Some(clock.utc_now()));
     }
 
     struct ConfigurationTestView {

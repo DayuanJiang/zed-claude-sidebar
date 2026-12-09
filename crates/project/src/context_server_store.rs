@@ -956,16 +956,19 @@ impl ContextServerStore {
                 })
                 .await?;
 
-            let remote_command = upstream_client.update(cx, |client, _| {
-                client.build_command(
-                    Some(response.path),
-                    &response.args,
-                    &response.env.into_iter().collect(),
-                    root_dir,
-                    None,
-                    Interactive::Yes,
-                )
-            })?;
+            let remote_command = upstream_client
+                .update(cx, |client, cx| {
+                    client.build_command_through_files(
+                        Some(response.path),
+                        &response.args,
+                        &response.env.into_iter().collect(),
+                        root_dir,
+                        None,
+                        Interactive::Yes,
+                        cx,
+                    )
+                })
+                .await?;
 
             let command = ContextServerCommand {
                 path: remote_command.program.into(),

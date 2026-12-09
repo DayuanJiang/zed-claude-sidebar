@@ -323,6 +323,61 @@ async fn test_log_store_removes_unavailable_copilot_server(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn test_log_store_shows_one_copilot_server_in_every_project(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(path!("/one"), json!({ "a.rs": "" })).await;
+    fs.insert_tree(path!("/two"), json!({ "b.rs": "" })).await;
+    let project_one = Project::test(fs.clone(), [path!("/one").as_ref()], cx).await;
+    let project_two = Project::test(fs, [path!("/two").as_ref()], cx).await;
+    let server_id = LanguageServerId(100);
+    let log_store = cx.new(|cx| LogStore::new(false, cx));
+    log_store.update(cx, |log_store, cx| {
+        log_store.add_project(&project_one, cx);
+        log_store.add_project(&project_two, cx);
+    });
+
+    let (server, fake_server) = lsp::FakeLanguageServer::new(
+        server_id,
+        lsp::LanguageServerBinary {
+            path: "path/to/copilot-language-server".into(),
+            arguments: Vec::new(),
+            env: None,
+        },
+        "copilot".to_string(),
+        Default::default(),
+        &mut cx.to_async(),
+    );
+    let server = Arc::new(server);
+    log_store.update(cx, |log_store, cx| {
+        log_store.sync_copilot_for_project(&project_one.downgrade(), Some(server.clone()), cx);
+        log_store.sync_copilot_for_project(&project_two.downgrade(), Some(server.clone()), cx);
+    });
+
+    fake_server.notify::<lsp::notification::LogMessage>(lsp::LogMessageParams {
+        typ: lsp::MessageType::LOG,
+        message: "hello from copilot".to_string(),
+    });
+    cx.run_until_parked();
+
+    for project in [&project_one, &project_two] {
+        let server_key = LanguageServerLogKey::new(
+            LanguageServerKind::Supplementary {
+                project: project.downgrade(),
+            },
+            server_id,
+        );
+        let logs = log_store.read_with(cx, |log_store, _| {
+            log_store
+                .server_logs(&server_key)
+                .map(|logs| logs.iter().map(|line| line.as_ref().to_string()).collect::<Vec<_>>())
+        });
+        assert_eq!(logs, Some(vec!["hello from copilot".to_string()]));
+    }
+}
+
+#[gpui::test]
 async fn test_lsp_log_view(cx: &mut TestAppContext) {
     zlog::init_test();
 

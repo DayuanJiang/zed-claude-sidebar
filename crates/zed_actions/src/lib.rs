@@ -416,6 +416,21 @@ pub mod text_finder {
     );
 }
 
+pub mod claude_sidebar {
+    use gpui::Action;
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    use std::path::PathBuf;
+
+    /// Adds a folder to the Claude sidebar as a project of its own and
+    /// switches to it.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = claude_sidebar)]
+    #[serde(deny_unknown_fields)]
+    pub struct OpenFolder {
+        pub path: PathBuf,
+    }
+}
 pub mod project_panel {
     use gpui::actions;
 

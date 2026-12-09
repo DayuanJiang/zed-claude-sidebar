@@ -566,7 +566,23 @@ impl LanguageServer {
             workspace_folders,
             cx,
             move |notification| {
-                log::info!(
+                // Copilot's own log lines and status updates, which nothing
+                // takes until its LSP log view opens, were 97% of Zed.log on
+                // 2026-11-16. A server's errors and warnings still go there.
+                let kind = notification
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("type"))
+                    .and_then(|kind| kind.as_u64());
+                let level = if notification.method == "window/logMessage"
+                    && matches!(kind, Some(1 | 2))
+                {
+                    log::Level::Info
+                } else {
+                    log::Level::Debug
+                };
+                log::log!(
+                    level,
                     "Language server with id {} sent unhandled notification {}:\n{}",
                     server_id,
                     notification.method,

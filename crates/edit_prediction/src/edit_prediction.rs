@@ -21,7 +21,7 @@ use cloud_llm_client::{
     ZED_VERSION_HEADER_NAME,
 };
 use collections::{HashMap, HashSet};
-use copilot::{Copilot, Reinstall};
+use copilot::{Copilot, GlobalCopilotAuth, Reinstall};
 use credentials_provider::CredentialsProvider;
 use db::kvp::{Dismissable, KeyValueStore};
 use edit_prediction_context::{RelatedExcerptStore, RelatedExcerptStoreEvent, RelatedFile};
@@ -374,6 +374,7 @@ struct ProjectState {
     license_detection_watchers: HashMap<WorktreeId, Rc<LicenseDetectionWatcher>>,
     _subscriptions: [gpui::Subscription; 2],
     copilot: Option<Entity<Copilot>>,
+    _copilot_focus: Option<gpui::Subscription>,
 }
 
 impl ProjectState {
@@ -1277,25 +1278,25 @@ impl EditPredictionStore {
         if DisableAiSettings::get(None, cx).disable_ai {
             return None;
         }
+        // Every project shares the server Zed starts for signing in, so the
+        // app runs one Copilot process however many projects are open.
+        let copilot = match GlobalCopilotAuth::try_global(cx) {
+            Some(auth) => auth.0.clone(),
+            None => {
+                let project = project.read(cx);
+                let node = project.node_runtime().cloned()?;
+                let server_id = project.languages().next_language_server_id();
+                let fs = project.fs().clone();
+                GlobalCopilotAuth::set_global(server_id, fs, node, cx).0
+            }
+        };
         let state = self.get_or_init_project(project, cx);
-
-        if state.copilot.is_some() {
-            return state.copilot.clone();
-        }
-        let _project = project.clone();
-        let project = project.read(cx);
-
-        let node = project.node_runtime().cloned();
-        if let Some(node) = node {
-            let next_id = project.languages().next_language_server_id();
-            let fs = project.fs().clone();
-
-            let copilot = cx.new(|cx| Copilot::new(Some(_project), next_id, fs, node, cx));
+        if state.copilot.as_ref() != Some(&copilot) {
+            state._copilot_focus =
+                Some(copilot.update(cx, |copilot, cx| copilot.watch_project(project, cx)));
             state.copilot = Some(copilot.clone());
-            Some(copilot)
-        } else {
-            None
         }
+        Some(copilot)
     }
 
     pub fn context_for_project_with_buffers<'a>(
@@ -1444,6 +1445,7 @@ impl EditPredictionStore {
                     }),
                 ],
                 copilot: None,
+                _copilot_focus: None,
             })
     }
 

@@ -2,6 +2,8 @@ mod app_menus;
 pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_permissions;
 mod migrate;
 #[cfg(target_os = "macos")]
 pub(crate) mod move_to_applications;
@@ -22,6 +24,7 @@ pub use app_menus::*;
 use assets::Assets;
 
 use breadcrumbs::Breadcrumbs;
+use claude_sidebar::ClaudeSidebar;
 use client::zed_urls;
 use collections::VecDeque;
 use debugger_ui::debugger_panel::DebugPanel;
@@ -77,7 +80,6 @@ use settings::{
     SettingsFile, SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
     initial_project_settings_content, initial_tasks_content, update_settings_file,
 };
-use sidebar::Sidebar;
 #[cfg(debug_assertions)]
 use workspace::workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError};
 
@@ -538,7 +540,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             window_handle
                 .update(cx, |_, window, cx| {
                     let sidebar =
-                        cx.new(|cx| Sidebar::new(multi_workspace_handle.clone(), window, cx));
+                        cx.new(|cx| ClaudeSidebar::new(multi_workspace_handle.clone(), window, cx));
                     multi_workspace_handle.update(cx, |multi_workspace, cx| {
                         multi_workspace.register_sidebar(sidebar, cx);
                     });
@@ -1521,6 +1523,8 @@ fn initialize_pane(
             toolbar.add_item(basedpyright_banner, window, cx);
             let image_view_toolbar = cx.new(|_| image_viewer::ImageViewToolbarControls::new());
             toolbar.add_item(image_view_toolbar, window, cx);
+            let pdf_view_toolbar = cx.new(|_| pdf_viewer::PdfViewToolbarControls::new());
+            toolbar.add_item(pdf_view_toolbar, window, cx);
         })
     });
 }
@@ -5904,6 +5908,7 @@ mod tests {
                 "buffer_search",
                 "call_hierarchy",
                 "channel_modal",
+                "claude_sidebar",
                 "cli",
                 "client",
                 "collab",
@@ -5949,6 +5954,7 @@ mod tests {
                 "outline",
                 "outline_panel",
                 "pane",
+                "pdf_viewer",
                 "picker",
                 "project_panel",
                 "project_search",
@@ -5956,6 +5962,7 @@ mod tests {
                 "projects",
                 "recent_projects",
                 "remote_debug",
+                "remote_servers",
                 "repl",
                 "search",
                 "settings_editor",
@@ -7323,6 +7330,318 @@ mod tests {
         will_restart
             .await
             .expect("reload should restart the app after the dirty item is resolved");
+    }
+
+    #[gpui::test]
+    async fn test_two_windows_of_a_local_folder_keep_their_workspaces(cx: &mut TestAppContext) {
+        use session::Session;
+        use workspace::{OpenMode, Workspace, WorkspaceId};
+
+        let app_state = init_test(cx);
+        let dir = path!("/dir1");
+        app_state.fs.as_fake().insert_tree(dir, json!({})).await;
+        let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+
+        let mut windows = Vec::new();
+        for _ in 0..2 {
+            let workspace::OpenResult { window, .. } = cx
+                .update(|cx| {
+                    Workspace::new_local(
+                        vec![dir.into()],
+                        app_state.clone(),
+                        None,
+                        None,
+                        None,
+                        OpenMode::Activate,
+                        cx,
+                    )
+                })
+                .await
+                .expect("failed to open the folder");
+            cx.run_until_parked();
+            windows.push(window);
+        }
+        let ids = |windows: &[WindowHandle<MultiWorkspace>], cx: &mut TestAppContext| {
+            let mut ids: Vec<WorkspaceId> = windows
+                .iter()
+                .filter_map(|window| {
+                    window
+                        .read_with(cx, |multi_workspace, cx| {
+                            multi_workspace.workspace().read(cx).database_id()
+                        })
+                        .ok()
+                        .flatten()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+        let before = ids(&windows, cx);
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0], before[1], "each window has its own saved workspace");
+
+        for window in &windows {
+            flush_workspace_serialization(window, cx).await;
+        }
+        cx.run_until_parked();
+        for window in &windows {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app_state.session.update(cx, |app_session, _cx| {
+                app_session
+                    .replace_session_for_test(Session::test_with_old_session(session_id.clone()));
+            });
+        });
+
+        let mut async_cx = cx.to_async();
+        crate::restore_or_create_workspace(app_state.clone(), &mut async_cx)
+            .await
+            .expect("failed to restore workspaces");
+        cx.run_until_parked();
+        let restored: Vec<WindowHandle<MultiWorkspace>> = cx.read(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect()
+        });
+        assert_eq!(ids(&restored, cx), before, "both windows come back with their own");
+    }
+
+    #[gpui::test]
+    async fn test_new_windows_of_a_local_folder_get_their_own_workspaces(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::{OpenMode, Workspace, WorkspaceId};
+
+        // Other tests share the fallback database, with rows of the same folders.
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let app_state = init_test(cx);
+        let dir = path!("/dir1");
+        app_state.fs.as_fake().insert_tree(dir, json!({})).await;
+        let open = |requesting_window, open_mode, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                Workspace::new_local(
+                    vec![dir.into()],
+                    app_state.clone(),
+                    requesting_window,
+                    None,
+                    None,
+                    open_mode,
+                    cx,
+                )
+            })
+        };
+        let id = |window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace.workspace().read(cx).database_id()
+                })
+                .ok()
+                .flatten()
+                .expect("a saved workspace")
+        };
+
+        let first = open(None, OpenMode::Activate, cx)
+            .await
+            .expect("failed to open the folder")
+            .window;
+        cx.run_until_parked();
+        flush_workspace_serialization(&first, cx).await;
+        // From the first window, in a new one.
+        let second = open(Some(first), OpenMode::NewWindow, cx)
+            .await
+            .expect("failed to open the folder in a new window")
+            .window;
+        cx.run_until_parked();
+        flush_workspace_serialization(&second, cx).await;
+        let mut saved = vec![id(first, cx), id(second, cx)];
+        assert_ne!(saved[0], saved[1], "the new window has its own saved workspace");
+
+        for window in [first, second] {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
+        // Opened at the same time, each still gets one of its own.
+        let opening = [
+            open(None, OpenMode::Activate, cx),
+            open(None, OpenMode::Activate, cx),
+        ];
+        let mut ids: Vec<WorkspaceId> = Vec::new();
+        for task in opening {
+            let window = task.await.expect("failed to open the folder").window;
+            ids.push(id(window, cx));
+        }
+        ids.sort();
+        saved.sort();
+        assert_eq!(ids, saved, "both saved workspaces are used, once each");
+    }
+
+    #[gpui::test]
+    async fn test_a_replaced_project_keeps_its_saved_workspace_in_the_session(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::{OpenMode, RemovalIntent, Workspace, WorkspaceDb};
+
+        // Other tests share the fallback database, with rows of the same folders.
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let app_state = init_test(cx);
+        for dir in [path!("/dir1"), path!("/dir2")] {
+            app_state.fs.as_fake().insert_tree(dir, json!({})).await;
+        }
+        let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+        let window = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![path!("/dir1").into()],
+                    app_state.clone(),
+                    None,
+                    None,
+                    None,
+                    OpenMode::Activate,
+                    cx,
+                )
+            })
+            .await
+            .expect("failed to open the first folder")
+            .window;
+        let replaced = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![path!("/dir2").into()],
+                    app_state.clone(),
+                    Some(window),
+                    None,
+                    None,
+                    OpenMode::Add,
+                    cx,
+                )
+            })
+            .await
+            .expect("failed to open the second folder")
+            .workspace;
+        cx.run_until_parked();
+        flush_workspace_serialization(&window, cx).await;
+        let saved = replaced
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .expect("a saved workspace");
+        let in_session = async |cx: &mut TestAppContext| {
+            let db = cx.update(|cx| WorkspaceDb::global(cx));
+            db.last_session_workspace_locations(&session_id, None, app_state.fs.as_ref())
+                .await
+                .expect("failed to read the session")
+                .into_iter()
+                .any(|workspace| workspace.workspace_id == saved)
+        };
+        assert!(in_session(cx).await);
+
+        // As when the project's connection is gone and another takes its
+        // place: removing it leaves its saved workspace in the session.
+        let removal = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.reopen_with_saved_workspace(vec![path!("/dir2").into()], saved);
+                multi_workspace.remove([replaced.clone()], RemovalIntent::KeepProject, window, cx)
+            })
+            .unwrap();
+        assert!(removal.await.expect("failed to remove the project"));
+        cx.run_until_parked();
+        assert!(in_session(cx).await, "the saved workspace stays in the session");
+    }
+
+    #[gpui::test]
+    async fn test_a_project_replaced_by_one_with_its_saved_workspace_keeps_it_in_the_session(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::{OpenMode, RemovalIntent, Workspace, WorkspaceDb};
+
+        // Other tests share the fallback database, with rows of the same folders.
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let app_state = init_test(cx);
+        for dir in [path!("/dir1"), path!("/dir2")] {
+            app_state.fs.as_fake().insert_tree(dir, json!({})).await;
+        }
+        let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+        let window = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![path!("/dir1").into()],
+                    app_state.clone(),
+                    None,
+                    None,
+                    None,
+                    OpenMode::Activate,
+                    cx,
+                )
+            })
+            .await
+            .expect("failed to open the first folder")
+            .window;
+        let replaced = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![path!("/dir2").into()],
+                    app_state.clone(),
+                    Some(window),
+                    None,
+                    None,
+                    OpenMode::Add,
+                    cx,
+                )
+            })
+            .await
+            .expect("failed to open the second folder")
+            .workspace;
+        cx.run_until_parked();
+        flush_workspace_serialization(&window, cx).await;
+        let saved = replaced
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .expect("a saved workspace");
+
+        // The project that takes its place opens first with its saved
+        // workspace, as Zed's Reconnect and the sidebar do.
+        let replacement = cx
+            .update(|cx| {
+                Workspace::new_local_with_saved_workspace(
+                    vec![path!("/dir2").into()],
+                    Some(saved),
+                    app_state.clone(),
+                    Some(window),
+                    None,
+                    None,
+                    OpenMode::Add,
+                    cx,
+                )
+            })
+            .await
+            .expect("failed to open the replacement")
+            .workspace;
+        assert_eq!(
+            replacement.read_with(cx, |workspace, _| workspace.database_id()),
+            Some(saved)
+        );
+        cx.run_until_parked();
+        flush_workspace_serialization(&window, cx).await;
+
+        let removal = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove([replaced.clone()], RemovalIntent::KeepProject, window, cx)
+            })
+            .unwrap();
+        assert!(removal.await.expect("failed to remove the project"));
+        // Right after the removal, before the replacement saves itself again.
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let in_session = db
+            .last_session_workspace_locations(&session_id, None, app_state.fs.as_ref())
+            .await
+            .expect("failed to read the session")
+            .into_iter()
+            .any(|workspace| workspace.workspace_id == saved);
+        assert!(in_session, "the saved workspace stays in the session");
     }
 
     #[gpui::test]

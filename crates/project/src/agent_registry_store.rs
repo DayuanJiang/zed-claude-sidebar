@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use collections::HashMap;
 use fs::Fs;
-use futures::{AsyncReadExt, future::join_all};
+use futures::{
+    AsyncReadExt, FutureExt as _,
+    future::{Shared, join_all},
+};
 use gpui::{
     App, AppContext as _, BackgroundExecutor, Context, Entity, FutureExt as _, Global,
     SharedString, Task, TaskExt,
@@ -124,7 +127,7 @@ pub struct AgentRegistryStore {
     agents: Vec<RegistryAgent>,
     is_fetching: bool,
     fetch_error: Option<SharedString>,
-    pending_refresh: Option<Task<()>>,
+    pending_refresh: Option<Shared<Task<()>>>,
     last_refresh: Option<Instant>,
 }
 
@@ -187,6 +190,14 @@ impl AgentRegistryStore {
         cx.notify();
     }
 
+    /// As an hour after the last refresh, with `http_client` to answer the
+    /// next one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn make_stale(&mut self, http_client: Arc<dyn HttpClient>) {
+        self.http_client = http_client;
+        self.last_refresh = None;
+    }
+
     pub fn agents(&self) -> &[RegistryAgent] {
         &self.agents
     }
@@ -224,7 +235,7 @@ impl AgentRegistryStore {
         let http_client = self.http_client.clone();
         let executor = cx.background_executor().clone();
 
-        self.pending_refresh = Some(cx.spawn(async move |this, cx| {
+        let refresh = cx.spawn(async move |this, cx| {
             let result = match fetch_registry_index(http_client.clone(), &executor).await {
                 Ok(data) => {
                     build_registry_agents(
@@ -258,7 +269,14 @@ impl AgentRegistryStore {
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.pending_refresh = Some(refresh.shared());
+    }
+
+    /// The refresh that is running, if one is. It is done once the store has
+    /// the agents it brought and has notified its observers.
+    pub fn pending_refresh(&self) -> Option<Shared<Task<()>>> {
+        self.pending_refresh.clone()
     }
 
     /// Refresh the registry if it hasn't been refreshed recently.

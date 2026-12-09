@@ -240,6 +240,29 @@ pub(super) async fn run_async(
     Some(results)
 }
 
+/// Fuzzy matches folder names, best match first. Returns each match's index
+/// into `names` with the byte positions to highlight.
+pub(super) fn match_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    query: &str,
+) -> Vec<(usize, Vec<usize>)> {
+    let candidates: Vec<StringMatchCandidate> = names
+        .into_iter()
+        .enumerate()
+        .map(|(ix, name)| StringMatchCandidate::new(ix, name.to_string()))
+        .collect();
+    fuzzy_nucleo::match_strings(
+        &candidates,
+        query,
+        fuzzy_nucleo::Case::smart_if_uppercase_in(query),
+        fuzzy_nucleo::LengthPenalty::On,
+        candidates.len(),
+    )
+    .into_iter()
+    .map(|found| (found.candidate_id, found.positions))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +587,17 @@ mod tests {
                 .collect();
             assert_eq!(project_indices, vec![1, 0]);
         });
+    }
+
+    #[test]
+    fn test_match_names_ranks_folders() {
+        let names = ["claude-code", "next-grammar-checker", "zap", "learn-claude-code"];
+        let found = match_names(names, "gram");
+        assert_eq!(found.first().map(|(ix, _)| *ix), Some(1));
+        assert_eq!(found[0].1, vec![5, 6, 7, 8]);
+
+        let found: Vec<usize> = match_names(names, "claude").into_iter().map(|(ix, _)| ix).collect();
+        assert_eq!(found, vec![0, 3]);
+        assert!(match_names(names, "qqq").is_empty());
     }
 }

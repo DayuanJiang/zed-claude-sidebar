@@ -44,7 +44,7 @@ use util::{ResultExt, maybe, rel_path::RelPath};
 use uuid::Uuid;
 
 use crate::{
-    WorkspaceId,
+    LiveWorkspaces, OpeningWorkspaces, WorkspaceId,
     path_list::{PathList, SerializedPathList},
     persistence::model::RemoteConnectionKind,
 };
@@ -371,6 +371,52 @@ pub fn read_serialized_multi_workspaces(
             })
         })
         .collect()
+}
+
+/// Adds, for each window of the last session, the workspace that window
+/// showed, as its own state names it. A workspace's row keeps the id of the
+/// window that saved it last, and a project one window shows can be saved
+/// last by another window that holds it in the background; without this the
+/// window that showed it would come back with another project, or not at
+/// all. The windows are those of `window_stack` (empty where the platform
+/// doesn't tell, as X11 without a window manager) and those the rows name.
+pub fn add_shown_workspaces(
+    session_workspaces: &mut Vec<model::SessionWorkspace>,
+    window_stack: &[WindowId],
+    cx: &App,
+) {
+    let mut window_ids = window_stack.to_vec();
+    for window_id in session_workspaces.iter().filter_map(|sw| sw.window_id) {
+        if !window_ids.contains(&window_id) {
+            window_ids.push(window_id);
+        }
+    }
+    for window_id in window_ids {
+        let Some(active_id) = read_multi_workspace_state(window_id, cx).active_workspace_id else {
+            continue;
+        };
+        if session_workspaces
+            .iter()
+            .any(|sw| sw.workspace_id == active_id && sw.window_id == Some(window_id))
+        {
+            continue;
+        }
+        if let Some(shown) = session_workspaces
+            .iter()
+            .find(|sw| sw.workspace_id == active_id)
+            .cloned()
+        {
+            session_workspaces.push(model::SessionWorkspace {
+                window_id: Some(window_id),
+                ..shown
+            });
+        }
+    }
+    session_workspaces.sort_by_key(|sw| {
+        sw.window_id
+            .and_then(|id| window_stack.iter().position(|&order_id| order_id == id))
+            .unwrap_or(usize::MAX)
+    });
 }
 
 const DEFAULT_DOCK_STATE_KEY: &str = "default_dock_state";
@@ -1088,12 +1134,59 @@ impl WorkspaceDb {
         self.workspace_for_roots_internal(worktree_roots, None)
     }
 
-    pub(crate) fn remote_workspace_for_roots<P: AsRef<Path>>(
+    /// The saved workspaces of these paths on this host, the one saved last
+    /// first, and those of closed windows (no session) after the others: two
+    /// windows can show the same folder. While the last session's windows
+    /// come back (`restoring`), only those of closed windows: a window not
+    /// back yet keeps its own, of the last session or, for a project group it
+    /// didn't open since, of one before.
+    pub(crate) fn remote_workspace_ids_for_roots<P: AsRef<Path>>(
         &self,
         worktree_roots: &[P],
-        remote_project_id: RemoteConnectionId,
-    ) -> Option<SerializedWorkspace> {
-        self.workspace_for_roots_internal(worktree_roots, Some(remote_project_id))
+        remote_connection_id: RemoteConnectionId,
+        restoring: bool,
+    ) -> Vec<WorkspaceId> {
+        let paths = PathList::new(worktree_roots).serialize().paths;
+        self.workspace_ids_for_paths_query(paths, remote_connection_id.0 as i32, restoring)
+            .log_err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(WorkspaceId)
+            .collect()
+    }
+
+    /// The saved workspaces of these local paths, ordered and filtered as
+    /// [`Self::remote_workspace_ids_for_roots`].
+    pub(crate) fn local_workspace_ids_for_roots<P: AsRef<Path>>(
+        &self,
+        worktree_roots: &[P],
+        restoring: bool,
+    ) -> Vec<WorkspaceId> {
+        let paths = PathList::new(worktree_roots).serialize().paths;
+        self.local_workspace_ids_for_paths_query(paths, restoring)
+            .log_err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(WorkspaceId)
+            .collect()
+    }
+
+    query! {
+        fn local_workspace_ids_for_paths_query(paths: String, restoring: bool) -> Result<Vec<i64>> {
+            SELECT workspace_id
+            FROM workspaces
+            WHERE paths IS ? AND remote_connection_id IS NULL AND (NOT ? OR session_id IS NULL)
+            ORDER BY session_id IS NULL, timestamp DESC
+        }
+    }
+
+    query! {
+        fn workspace_ids_for_paths_query(paths: String, remote_connection_id: i32, restoring: bool) -> Result<Vec<i64>> {
+            SELECT workspace_id
+            FROM workspaces
+            WHERE paths IS ? AND remote_connection_id IS ? AND (NOT ? OR session_id IS NULL)
+            ORDER BY session_id IS NULL, timestamp DESC
+        }
     }
 
     pub(crate) fn workspace_for_roots_internal<P: AsRef<Path>>(
@@ -1164,6 +1257,7 @@ impl WorkspaceDb {
                 WHERE
                     paths IS ? AND
                     remote_connection_id IS ?
+                ORDER BY timestamp DESC
                 LIMIT 1
             })
             .and_then(|mut prepared_statement| {
@@ -1494,11 +1588,42 @@ impl WorkspaceDb {
         ret
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
+        self.save_workspace_keeping(
+            workspace,
+            OpeningWorkspaces::default(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await
+    }
+
+    /// Saves `workspace`, and the saved workspaces projects are opening with
+    /// (`opening`, looked at as this writes) stay: one without a session yet
+    /// is no old one of these paths, and its editors would go with it. So do
+    /// those windows show or keep for a project group (`kept`), whatever
+    /// their session, and those of the projects in Zed's windows (`live`,
+    /// also looked at as this writes: a project that opened after this save
+    /// began has saved by then, and let go of its claim).
+    pub(crate) async fn save_workspace_keeping(
+        &self,
+        workspace: SerializedWorkspace,
+        opening: OpeningWorkspaces,
+        kept: HashSet<WorkspaceId>,
+        live: LiveWorkspaces,
+    ) {
         let paths = workspace.paths.serialize();
         let identity_paths = workspace.identity_paths.map(|paths| paths.serialize());
         log::debug!("Saving workspace at location: {:?}", workspace.location);
-        self.write(move |conn| {
+        let old_locations = (
+            workspace.id,
+            paths.paths.clone(),
+            workspace.location.clone(),
+            workspace.session_id.clone(),
+            workspace.window_id,
+        );
+        let saved = self.write(move |conn| {
             conn.with_savepoint("update_worktrees", || {
                 let remote_connection_id = match workspace.location.clone() {
                     SerializedWorkspaceLocation::Local => None,
@@ -1587,23 +1712,25 @@ impl WorkspaceDb {
                     }
                 }
 
-                // Clear out old workspaces with the same paths.
-                // Skip this for empty workspaces - they are identified by workspace_id, not paths.
-                // Multiple empty workspaces with different content should coexist.
-                if !paths.paths.is_empty() {
-                    conn.exec_bound(sql!(
-                        DELETE
-                        FROM workspaces
-                        WHERE
-                            workspace_id != ?1 AND
-                            paths IS ?2 AND
-                            remote_connection_id IS ?3
-                    ))?((
-                        workspace.id,
-                        paths.paths.clone(),
-                        remote_connection_id,
+                // Two windows can show the same folder of a host, each with
+                // a workspace of its own, which this index of one workspace
+                // per folder and host doesn't allow: the second one's saves
+                // failed. Dropped here, the first time, rather than in a
+                // migration, which the migrations Zed adds later would have
+                // to follow.
+                let index_there = conn
+                    .select_row_bound::<(&str, &str), String>(sql!(
+                        SELECT name FROM sqlite_master WHERE type = ? AND name = ?
                     ))
-                    .context("clearing out old locations")?;
+                    .and_then(|mut select| select(("index", "ix_workspaces_location")))
+                    .log_err()
+                    .flatten()
+                    .is_some();
+                if index_there {
+                    conn.exec(sql!(DROP INDEX IF EXISTS ix_workspaces_location;))
+                        .and_then(|mut drop_index| drop_index())
+                        .context("dropping the index of one workspace per folder")
+                        .log_err();
                 }
 
                 // Upsert
@@ -1682,6 +1809,69 @@ impl WorkspaceDb {
                 Self::save_pane_group(conn, workspace.id, &workspace.center_group, None)
                     .context("save pane group in save workspace")?;
 
+                Ok(())
+            })
+            .log_err()
+            .is_some()
+        })
+        .await;
+        // A save that failed left the workspace as it was; the old rows of
+        // its folder stay with it.
+        if !saved {
+            return;
+        }
+
+        // Clear out old workspaces with the same paths, in a write of its
+        // own: no open claims a saved workspace until it committed, so one
+        // claimed later reads it as this left it (`claim_saved_workspace`),
+        // and the claims, also the window thread's, wait for no more than
+        // this.
+        // Skip this for empty workspaces - they are identified by workspace_id, not paths.
+        // Multiple empty workspaces with different content should coexist.
+        // Another window can show the same paths with a workspace of its
+        // own, which stays: one of this session, or one of an earlier
+        // session whose window comes back later or keeps it for a project
+        // group, also when this window closes and saves itself without a
+        // session. A closed window's has no session, and an older one of
+        // this window goes.
+        let (workspace_id, paths, location, session_id, window_id) = old_locations;
+        if paths.is_empty() {
+            return;
+        }
+        self.write(move |conn| {
+            let opening = opening.held();
+            let live = live.0.lock();
+            conn.with_savepoint("clear_old_locations", || {
+                let remote_connection_id = match location {
+                    SerializedWorkspaceLocation::Local => None,
+                    SerializedWorkspaceLocation::Remote(connection_options) => Some(
+                        Self::get_or_create_remote_connection_internal(conn, connection_options)?
+                            .0,
+                    ),
+                };
+                let old_workspaces = conn.select_bound::<_, i64>(sql!(
+                    SELECT workspace_id
+                    FROM workspaces
+                    WHERE
+                        workspace_id != ?1 AND
+                        paths IS ?2 AND
+                        remote_connection_id IS ?3 AND
+                        (session_id IS NULL OR
+                            (session_id IS ?4 AND window_id IS ?5))
+                ))?((workspace_id, paths, remote_connection_id, session_id, window_id))
+                .context("finding old locations")?;
+                for old_workspace in old_workspaces.into_iter().map(WorkspaceId) {
+                    if opening.contains(&old_workspace)
+                        || kept.contains(&old_workspace)
+                        || live.values().any(|live| *live == old_workspace)
+                    {
+                        continue;
+                    }
+                    conn.exec_bound(sql!(DELETE FROM workspaces WHERE workspace_id = ?))?(
+                        old_workspace,
+                    )
+                    .context("clearing out old locations")?;
+                }
                 Ok(())
             })
             .log_err();
@@ -3603,6 +3793,383 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_local_workspaces_of_windows_not_back_yet_stay_theirs() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_local_workspaces_not_back_yet").await;
+        let workspace = |id: i64, session_id: Option<&str>, window_id: u64| SerializedWorkspace {
+            id: WorkspaceId(id),
+            paths: PathList::new(&["/app"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: session_id.map(str::to_string),
+            window_id: Some(window_id),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        // A window keeps one of a session before for a project group it
+        // didn't open since.
+        db.save_workspace(workspace(3, Some("r"), 30)).await;
+        db.save_workspace(workspace(1, Some("s"), 10)).await;
+        db.save_workspace(workspace(2, None, 20)).await;
+        let mut ids = db.local_workspace_ids_for_roots(&["/app"], false);
+        ids.sort();
+        assert_eq!(ids, [WorkspaceId(1), WorkspaceId(2), WorkspaceId(3)]);
+        // While the windows of the last session come back, theirs stay theirs,
+        // also the older one.
+        assert_eq!(
+            db.local_workspace_ids_for_roots(&["/app"], true),
+            [WorkspaceId(2)]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_workspace_a_window_opens_with_stays_when_another_saves() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_opening_workspace_stays").await;
+        let host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "devbox".into(),
+            ..Default::default()
+        });
+        let host_id = db
+            .get_or_create_remote_connection(host.clone())
+            .await
+            .unwrap();
+        let workspace = |id: i64, paths: &[&str], session_id: Option<&str>, window_id: u64| {
+            SerializedWorkspace {
+                id: WorkspaceId(id),
+                paths: PathList::new(paths),
+                identity_paths: None,
+                location: SerializedWorkspaceLocation::Remote(host.clone()),
+                center_group: Default::default(),
+                window_bounds: Default::default(),
+                bookmarks: Default::default(),
+                breakpoints: Default::default(),
+                display: Default::default(),
+                docks: Default::default(),
+                centered_layout: false,
+                session_id: session_id.map(str::to_string),
+                window_id: Some(window_id),
+                user_toolchains: Default::default(),
+                recent_navigation_history: Default::default(),
+            }
+        };
+        // A window closed long ago left a workspace without a session, which
+        // a second window of the folder opens with while its server starts.
+        db.save_workspace(workspace(2, &["/app"], None, 20)).await;
+        let opening = OpeningWorkspaces::default();
+        let held = opening.claim(WorkspaceId(2));
+        db.save_workspace_keeping(
+            workspace(1, &["/app"], Some("s"), 10),
+            opening.clone(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+        // Once the open let go of it, it is an old one of the folder.
+        drop(held);
+        db.save_workspace_keeping(
+            workspace(1, &["/app"], Some("s"), 10),
+            opening,
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_none());
+
+        // A workspace asked for by id is one of the host's folders only with
+        // the folders it has.
+        db.save_workspace(workspace(3, &["/app", "/lib"], Some("s"), 30))
+            .await;
+        assert!(
+            !db.remote_workspace_ids_for_roots(&["/app"], host_id, false)
+                .contains(&WorkspaceId(3))
+        );
+        assert!(
+            db.remote_workspace_ids_for_roots(&["/app", "/lib"], host_id, false)
+                .contains(&WorkspaceId(3))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_workspace_another_save_deleted_after_it_was_chosen_isnt_opened_with() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_chosen_workspace_deleted").await;
+        let host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "devbox".into(),
+            ..Default::default()
+        });
+        let workspace = |id: i64, session_id: Option<&str>, window_id: u64| SerializedWorkspace {
+            id: WorkspaceId(id),
+            paths: PathList::new(&["/app"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Remote(host.clone()),
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: session_id.map(str::to_string),
+            window_id: Some(window_id),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        let opening = OpeningWorkspaces::default();
+        // A window chose the workspace a window closed long ago left, and
+        // another window's save of the folder deleted it before the claim.
+        db.save_workspace(workspace(2, None, 20)).await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+        db.save_workspace_keeping(
+            workspace(1, Some("s"), 10),
+            opening.clone(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        assert!(crate::claim_saved_workspace(&opening, &db, WorkspaceId(2), |_| true).is_none());
+        assert!(!opening.contains(&WorkspaceId(2)));
+        // Claimed while it is there, it stays through the next save.
+        db.save_workspace(workspace(2, None, 20)).await;
+        let claimed = crate::claim_saved_workspace(&opening, &db, WorkspaceId(2), |_| true);
+        assert!(claimed.is_some());
+        db.save_workspace_keeping(
+            workspace(1, Some("s"), 10),
+            opening.clone(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_two_windows_of_a_session_keep_their_workspaces_of_one_folder() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_two_windows_of_one_folder").await;
+        // On a host: there an index allowed one workspace per folder.
+        let host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "devbox".into(),
+            ..Default::default()
+        });
+        let host_id = db
+            .get_or_create_remote_connection(host.clone())
+            .await
+            .unwrap();
+        let workspace = |id: i64, session_id: Option<&str>, window_id: u64| SerializedWorkspace {
+            id: WorkspaceId(id),
+            paths: PathList::new(&["/app"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Remote(host.clone()),
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: session_id.map(str::to_string),
+            window_id: Some(window_id),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        db.save_workspace(workspace(1, Some("s"), 10)).await;
+        db.save_workspace(workspace(2, Some("s"), 20)).await;
+        assert!(db.workspace_for_id(WorkspaceId(1)).is_some());
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+        let mut ids = db.remote_workspace_ids_for_roots(&["/app"], host_id, false);
+        ids.sort();
+        assert_eq!(ids, [WorkspaceId(1), WorkspaceId(2)]);
+
+        // Zed starts again: the first window saves before the second one is
+        // back, whose workspace stays.
+        db.save_workspace(workspace(1, Some("t"), 30)).await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+
+        // Closing a window saves its workspace without a session, which
+        // leaves the other window's; a closed window's makes way, and so
+        // does an older one of the same window.
+        db.save_workspace(workspace(2, None, 20)).await;
+        assert!(db.workspace_for_id(WorkspaceId(1)).is_some());
+        db.save_workspace(workspace(1, Some("t"), 30)).await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_none());
+        db.save_workspace(workspace(3, Some("t"), 30)).await;
+        assert!(db.workspace_for_id(WorkspaceId(1)).is_none());
+        assert_eq!(
+            db.remote_workspace_ids_for_roots(&["/app"], host_id, false),
+            [WorkspaceId(3)]
+        );
+
+        // While the windows of session "t" come back, theirs stay theirs,
+        // also one a window keeps from a session before for a project group
+        // it didn't open since.
+        db.save_workspace(workspace(5, Some("r"), 50)).await;
+        db.save_workspace(workspace(4, None, 40)).await;
+        assert_eq!(
+            db.remote_workspace_ids_for_roots(&["/app"], host_id, true),
+            [WorkspaceId(4)]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_workspace_of_a_session_before_the_last_one_stays() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_session_before_the_last_one").await;
+        let host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "devbox".into(),
+            ..Default::default()
+        });
+        let workspace = |id: i64, session_id: Option<&str>, window_id: u64| SerializedWorkspace {
+            id: WorkspaceId(id),
+            paths: PathList::new(&["/app"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Remote(host.clone()),
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: session_id.map(str::to_string),
+            window_id: Some(window_id),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        // A window keeps a workspace of session "r" for a project group it
+        // hasn't opened since; after a restart another window of the folder
+        // comes back and saves first, before that window is back to say it
+        // keeps it.
+        db.save_workspace(workspace(2, Some("r"), 20)).await;
+        db.save_workspace(workspace(3, Some("s"), 30)).await;
+        db.save_workspace_keeping(
+            workspace(1, Some("t"), 10),
+            OpeningWorkspaces::default(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+        assert!(db.workspace_for_id(WorkspaceId(3)).is_some());
+        // A window that closes saves without a session, and leaves them too.
+        db.save_workspace_keeping(
+            workspace(1, None, 10),
+            OpeningWorkspaces::default(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+        assert!(db.workspace_for_id(WorkspaceId(3)).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_a_failed_save_leaves_the_old_rows_of_its_folder() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_a_failed_save_leaves_the_old_rows").await;
+        let workspace = |id: i64, session_id: Option<&str>| SerializedWorkspace {
+            id: WorkspaceId(id),
+            paths: PathList::new(&["/app"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: session_id.map(str::to_string),
+            window_id: Some(10),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        // A closed window's row, which the next save of the folder deletes.
+        db.save_workspace(workspace(2, None)).await;
+        // The next save fails, as on a full disk.
+        db.write(|conn| {
+            conn.exec(sql!(DROP TABLE recent_navigation_history;))
+                .unwrap()()
+            .unwrap()
+        })
+        .await;
+        db.save_workspace_keeping(
+            workspace(1, Some("t")),
+            OpeningWorkspaces::default(),
+            HashSet::default(),
+            LiveWorkspaces::default(),
+        )
+        .await;
+        let row = |id: i64| {
+            db.select_row_bound::<WorkspaceId, WorkspaceId>(sql!(
+                SELECT workspace_id FROM workspaces WHERE workspace_id = ?
+            ))
+            .unwrap()(WorkspaceId(id))
+            .unwrap()
+        };
+        assert_eq!(row(1), None, "the failed save wrote nothing");
+        assert_eq!(row(2), Some(WorkspaceId(2)), "the old row stays");
+    }
+
+    /// A project that opened and saved after a save of its folder began, and
+    /// let go of its claim, keeps its row: the save looks at the projects in
+    /// Zed's windows as it deletes, not as it began.
+    #[gpui::test]
+    async fn test_a_save_keeps_the_row_of_a_project_that_opened_meanwhile() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_a_save_keeps_the_row_of_a_project_that_opened")
+            .await;
+        let workspace = |id: i64| SerializedWorkspace {
+            id: WorkspaceId(id),
+            paths: PathList::new(&["/app"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: Some("s".to_string()),
+            window_id: Some(10),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        // B, a second project of the folder in the same window, saved.
+        db.save_workspace(workspace(2)).await;
+        // A's save began before B was in the window: `kept` doesn't have B,
+        // the projects in the windows have it by the time A deletes.
+        let live = LiveWorkspaces::default();
+        live.0
+            .lock()
+            .insert(gpui::EntityId::from(2u64), WorkspaceId(2));
+        db.save_workspace_keeping(
+            workspace(1),
+            OpeningWorkspaces::default(),
+            HashSet::default(),
+            live,
+        )
+        .await;
+        assert!(db.workspace_for_id(WorkspaceId(2)).is_some());
+    }
+
+    #[gpui::test]
     async fn test_session_workspaces() {
         zlog::init_test();
 
@@ -4799,6 +5366,75 @@ mod tests {
         assert_eq!(group_none.active_workspace.workspace_id, WorkspaceId(4));
         assert_eq!(group_none.state.active_workspace_id, None);
         assert_eq!(group_none.state.sidebar_open, false);
+    }
+
+    #[gpui::test]
+    async fn test_a_window_comes_back_when_another_window_saved_its_workspace_last(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::persistence::model::MultiWorkspaceState;
+
+        // Window 10 shows /a and holds /b in the background, which window 20
+        // shows. Window 10 saved /b last, so both rows name window 10.
+        let window_10 = WindowId::from(10u64);
+        let window_20 = WindowId::from(20u64);
+        let kvp = cx.update(|cx| KeyValueStore::global(cx));
+        for (window_id, active) in [(window_10, 1), (window_20, 2)] {
+            write_multi_workspace_state(
+                &kvp,
+                window_id,
+                MultiWorkspaceState {
+                    active_workspace_id: Some(WorkspaceId(active)),
+                    project_groups: vec![],
+                    sidebar_open: false,
+                    sidebar_state: None,
+                },
+            )
+            .await;
+        }
+        let mut session_workspaces = vec![
+            SessionWorkspace {
+                workspace_id: WorkspaceId(1),
+                location: SerializedWorkspaceLocation::Local,
+                paths: PathList::new(&["/a"]),
+                window_id: Some(window_10),
+            },
+            SessionWorkspace {
+                workspace_id: WorkspaceId(2),
+                location: SerializedWorkspaceLocation::Local,
+                paths: PathList::new(&["/b"]),
+                window_id: Some(window_10),
+            },
+        ];
+
+        let shown = |mut session_workspaces: Vec<SessionWorkspace>,
+                     window_stack: &[WindowId],
+                     cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                add_shown_workspaces(&mut session_workspaces, window_stack, cx);
+                read_serialized_multi_workspaces(session_workspaces, cx)
+                    .iter()
+                    .map(|result| result.active_workspace.workspace_id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            shown(session_workspaces.clone(), &[window_20, window_10], cx),
+            vec![WorkspaceId(2), WorkspaceId(1)]
+        );
+
+        // Without the order of the windows, as on X11 without a window
+        // manager, window 20 is known from a row of its own.
+        session_workspaces.push(SessionWorkspace {
+            workspace_id: WorkspaceId(3),
+            location: SerializedWorkspaceLocation::Local,
+            paths: PathList::default(),
+            window_id: Some(window_20),
+        });
+        assert_eq!(
+            shown(session_workspaces, &[], cx),
+            vec![WorkspaceId(1), WorkspaceId(2)]
+        );
     }
 
     #[gpui::test]

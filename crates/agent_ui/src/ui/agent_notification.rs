@@ -12,6 +12,7 @@ pub struct AgentNotification {
     caption: Option<SharedString>,
     icon: IconName,
     project_name: Option<SharedString>,
+    view_on_click: bool,
 }
 
 impl AgentNotification {
@@ -26,7 +27,14 @@ impl AgentNotification {
             caption: caption,
             icon,
             project_name: project_name.map(|name| name.into()),
+            view_on_click: false,
         }
+    }
+
+    /// Clicking anywhere on the pop-up views it, in place of a View button.
+    pub fn view_on_click(mut self) -> Self {
+        self.view_on_click = true;
+        self
     }
 
     pub fn window_options(screen: Rc<dyn PlatformDisplay>, cx: &App) -> WindowOptions {
@@ -108,18 +116,31 @@ impl Render for AgentNotification {
             .id("agent-notification")
             .size_full()
             .p_3()
-            .gap_4()
+            .map(|this| {
+                if self.view_on_click {
+                    this.gap_2()
+                } else {
+                    this.gap_4()
+                }
+            })
             .justify_between()
             .elevation_3(cx)
             .text_ui(cx)
             .font(ui_font)
             .border_color(cx.theme().colors().border)
             .rounded_xl()
+            .when(self.view_on_click, |this| {
+                this.cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _, cx| this.accept(cx)))
+            })
             .child(
+                // The text gives way to the buttons, so a long title can't
+                // push them out of the window.
                 h_flex()
                     .items_start()
                     .gap_2()
                     .flex_1()
+                    .min_w_0()
                     .child(
                         h_flex().h(line_height).justify_center().child(
                             Icon::new(self.icon)
@@ -130,6 +151,7 @@ impl Render for AgentNotification {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .max_w(px(300.))
                             .child(
                                 div()
@@ -143,6 +165,7 @@ impl Render for AgentNotification {
                             .child(
                                 h_flex()
                                     .relative()
+                                    .min_w_0()
                                     .gap_1p5()
                                     .text_size(px(12.))
                                     .text_color(cx.theme().colors().text_muted)
@@ -151,9 +174,17 @@ impl Render for AgentNotification {
                                         self.project_name.clone(),
                                         |description, project_name| {
                                             let has_caption = self.caption.is_some();
+                                            // The sidebar's pop-ups name the
+                                            // SSH host after the folder.
                                             let project = div()
                                                 .truncate()
-                                                .when(has_caption, |this| this.max_w_16())
+                                                .when(has_caption, |this| {
+                                                    if self.view_on_click {
+                                                        this.max_w_24()
+                                                    } else {
+                                                        this.max_w_16()
+                                                    }
+                                                })
                                                 .child(project_name);
                                             let mut row = h_flex().gap_1p5().child(project);
                                             if has_caption {
@@ -175,25 +206,38 @@ impl Render for AgentNotification {
                             ),
                     ),
             )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Button::new("open", "View")
-                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                            .full_width()
-                            .on_click({
-                                cx.listener(move |this, _event, _, cx| {
-                                    this.accept(cx);
-                                })
-                            }),
+            .map(|this| {
+                // A pop-up that opens on click only needs a small close
+                // button, which leaves room for the title.
+                if self.view_on_click {
+                    this.child(
+                        IconButton::new("dismiss", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(ui::Tooltip::text("Dismiss"))
+                            .on_click(cx.listener(|this, _event, _, cx| this.dismiss(cx))),
                     )
-                    .child(Button::new("dismiss", "Dismiss").full_width().on_click({
-                        cx.listener(move |this, _event, _, cx| {
-                            this.dismiss(cx);
-                        })
-                    })),
-            )
+                } else {
+                    this.child(
+                        v_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("open", "View")
+                                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                    .full_width()
+                                    .on_click({
+                                        cx.listener(move |this, _event, _, cx| {
+                                            this.accept(cx);
+                                        })
+                                    }),
+                            )
+                            .child(Button::new("dismiss", "Dismiss").full_width().on_click({
+                                cx.listener(move |this, _event, _, cx| {
+                                    this.dismiss(cx);
+                                })
+                            })),
+                    )
+                }
+            })
     }
 }

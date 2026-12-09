@@ -13,6 +13,7 @@ use settings::Settings;
 pub use settings::SidebarSide;
 use std::cell::Cell;
 use std::path::PathBuf;
+use collections::HashMap;
 use std::rc::Rc;
 use ui::prelude::*;
 use util::ResultExt;
@@ -25,7 +26,7 @@ use ui::{ContextMenu, right_click_menu};
 
 const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
-use crate::open_remote_project_with_existing_connection;
+use crate::open_remote_project_with_existing_connection_in;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     Panel, Workspace, WorkspaceId, client_side_decorations,
@@ -317,6 +318,12 @@ pub struct MultiWorkspace {
     sidebar_open: bool,
     sidebar_overlay: Option<AnyView>,
     pending_removal_tasks: Vec<Task<()>>,
+    /// The saved workspace the next SSH project opened with these paths
+    /// goes on with, see [`Self::reopen_with_saved_workspace`].
+    reopen_with: Option<(Vec<PathBuf>, WorkspaceId)>,
+    /// The saved workspaces of the window's SSH project groups from last
+    /// time, for the ones not opened since.
+    group_workspaces: HashMap<ProjectGroupKey, WorkspaceId>,
     _serialize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     previous_focus_handle: Option<FocusHandle>,
@@ -378,6 +385,8 @@ impl MultiWorkspace {
             sidebar_open: false,
             sidebar_overlay: None,
             pending_removal_tasks: Vec::new(),
+            reopen_with: None,
+            group_workspaces: HashMap::default(),
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
@@ -819,7 +828,7 @@ impl MultiWorkspace {
     pub fn restore_project_groups(
         &mut self,
         groups: Vec<SerializedProjectGroupState>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let mut restored: Vec<ProjectGroupState> = Vec::new();
         for SerializedProjectGroupState { key, expanded } in groups {
@@ -831,12 +840,22 @@ impl MultiWorkspace {
             }
             restored.push(ProjectGroupState { key, expanded });
         }
+        let keys = |groups: &[ProjectGroupState]| {
+            groups.iter().map(|group| group.key.clone()).collect::<Vec<_>>()
+        };
+        let before = keys(&self.project_groups);
         for existing in std::mem::take(&mut self.project_groups) {
             if !restored.iter().any(|group| group.key == existing.key) {
                 restored.push(existing);
             }
         }
+        let changed = keys(&restored) != before;
         self.project_groups = restored;
+        // Those who follow the groups, as the Claude sidebar does to see a
+        // group removed later, learn of the ones that came back.
+        if changed {
+            cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        }
     }
 
     pub fn project_group_keys(&self) -> Vec<ProjectGroupKey> {
@@ -1056,14 +1075,17 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds an existing workspace whose root paths and host exactly match.
+    /// Finds an existing workspace whose root paths and host exactly match,
+    /// the newest of several, as `find_existing_workspace` takes it: a
+    /// project kept for its unsaved changes after another took its place
+    /// (`remove_replaced_workspace`) is older than that one.
     pub fn workspace_for_paths(
         &self,
         path_list: &PathList,
         host: Option<&RemoteConnectionOptions>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        for workspace in self.workspaces() {
+        for workspace in self.held.iter().rev().map(|held| &held.workspace) {
             let root_paths = PathList::new(&workspace.read(cx).root_paths(cx));
             let key = workspace.read(cx).project_group_key(cx);
             let host_matches = key.host().as_ref() == host;
@@ -1176,7 +1198,7 @@ impl MultiWorkspace {
             let window_handle =
                 window_handle.ok_or_else(|| anyhow::anyhow!("Window is not a MultiWorkspace"))?;
 
-            let (workspace, _items) = open_remote_project_with_existing_connection(
+            let (workspace, _items) = open_remote_project_with_existing_connection_in(
                 connection_options,
                 new_project,
                 effective_paths_vec,
@@ -1184,6 +1206,7 @@ impl MultiWorkspace {
                 window_handle,
                 provisional_project_group_key,
                 source_workspace,
+                open_mode,
                 cx,
             )
             .await?;
@@ -1263,10 +1286,23 @@ impl MultiWorkspace {
                 return Ok(workspace);
             }
 
+            let saved_workspace = requesting_window.and_then(|requesting_window| {
+                requesting_window
+                    .update(cx, |multi_workspace, _, cx| {
+                        multi_workspace.take_saved_workspace_for(
+                            None,
+                            effective_path_list.paths(),
+                            cx,
+                        )
+                    })
+                    .ok()
+                    .flatten()
+            });
             let result = cx
                 .update(|cx| {
-                    Workspace::new_local(
+                    Workspace::new_local_with_saved_workspace(
                         effective_path_list.paths().to_vec(),
+                        saved_workspace,
                         app_state,
                         requesting_window,
                         None,
@@ -1400,6 +1436,112 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    /// A project that takes the place of one whose server ended, opened next
+    /// with these paths, goes on with that one's saved workspace, as Zed's
+    /// Reconnect does: the window's saved size, place and layout stay its
+    /// own, also with another window of the same folder. Removing the old
+    /// project meanwhile keeps the saved workspace tied to this window.
+    pub fn reopen_with_saved_workspace(&mut self, paths: Vec<PathBuf>, workspace_id: WorkspaceId) {
+        self.reopen_with = Some((paths, workspace_id));
+    }
+
+    /// The saved workspace a project of these paths opens with in this
+    /// window: for an SSH project one it takes the place of, or else the one
+    /// its project group had last time.
+    pub(crate) fn take_saved_workspace_for(
+        &mut self,
+        host: Option<&RemoteConnectionOptions>,
+        paths: &[PathBuf],
+        cx: &App,
+    ) -> Option<WorkspaceId> {
+        // Another project opening first leaves it to the one it waits for.
+        let reopen_with = host
+            .and_then(|_| {
+                self.reopen_with
+                    .take_if(|(reopen_paths, _)| reopen_paths.as_slice() == paths)
+            })
+            .map(|(_, workspace_id)| workspace_id);
+        let paths = PathList::new(paths);
+        reopen_with.or_else(|| {
+            self.group_workspaces
+                .iter()
+                .find(|(key, workspace_id)| {
+                    let same_host = match (key.host(), host) {
+                        (Some(key_host), Some(host)) => {
+                            key_host.display_name() == host.display_name()
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    // Not one a project of the window has: its group's
+                    // project took other folders since, and has it now.
+                    same_host
+                        && *key.path_list() == paths
+                        && !self
+                            .workspaces()
+                            .any(|workspace| workspace.read(cx).database_id() == Some(**workspace_id))
+                })
+                .map(|(_, workspace_id)| *workspace_id)
+        })
+    }
+
+    /// See [`Self::reopen_with_saved_workspace`], for a project that didn't
+    /// open.
+    pub fn forget_reopen_with(&mut self) {
+        self.reopen_with = None;
+    }
+
+    /// Notes the saved workspaces the window's project groups had last time.
+    pub fn remember_group_workspaces(
+        &mut self,
+        group_workspaces: impl IntoIterator<Item = (ProjectGroupKey, WorkspaceId)>,
+    ) {
+        self.group_workspaces.extend(group_workspaces);
+    }
+
+    /// The saved workspaces waiting for a project of this window, which
+    /// another window doesn't take: those of project groups it has from last
+    /// time and hasn't opened yet, and the one a project taking the place of
+    /// another opens with, see [`Self::reopen_with_saved_workspace`].
+    pub fn waiting_group_workspaces(&self, cx: &App) -> Vec<WorkspaceId> {
+        self.group_workspaces
+            .iter()
+            .filter(|(key, _)| {
+                self.project_groups.iter().any(|group| group.key == **key)
+                    && !self
+                        .workspaces()
+                        .any(|workspace| is_project_of_group(workspace.read(cx), key, cx))
+            })
+            .map(|(_, workspace_id)| *workspace_id)
+            .chain(self.reopen_with.as_ref().map(|(_, workspace_id)| *workspace_id))
+            .collect()
+    }
+
+    /// The saved workspace of a project group: its project's, or the one it
+    /// had last time. A dead project kept for its unsaved changes next to
+    /// the one that took its saved workspace has none.
+    pub(crate) fn group_workspace_id(&self, key: &ProjectGroupKey, cx: &App) -> Option<WorkspaceId> {
+        self.workspaces()
+            .filter(|workspace| is_project_of_group(workspace.read(cx), key, cx))
+            .find_map(|workspace| workspace.read(cx).database_id())
+            .or_else(|| self.group_workspaces.get(key).copied())
+    }
+
+    /// Whether a project Zed opens again in this one's place, as after
+    /// connecting again to its host, goes on with its saved workspace: one
+    /// in the window with the same, or the one that opens next, see
+    /// [`Self::reopen_with_saved_workspace`].
+    pub(crate) fn keeps_saved_workspace(&self, workspace: &Entity<Workspace>, cx: &App) -> bool {
+        workspace.read(cx).database_id().is_some_and(|workspace_id| {
+            self.workspaces().any(|other| {
+                other != workspace && other.read(cx).database_id() == Some(workspace_id)
+            }) || self
+                .reopen_with
+                .as_ref()
+                .is_some_and(|(_, reopen_id)| *reopen_id == workspace_id)
+        })
+    }
+
     /// Detaches a workspace: clears session state, DB binding, cached
     /// group key, and emits `WorkspaceRemoved`. The DB row is preserved
     /// so the workspace still appears in the recent-projects list.
@@ -1419,7 +1561,11 @@ impl MultiWorkspace {
             workspace._serialize_workspace_task.take();
         });
 
-        if let Some(workspace_id) = workspace.read(cx).database_id() {
+        let workspace_id = workspace
+            .read(cx)
+            .database_id()
+            .filter(|_| !self.keeps_saved_workspace(workspace, cx));
+        if let Some(workspace_id) = workspace_id {
             let db = crate::persistence::WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks
@@ -1455,8 +1601,9 @@ impl MultiWorkspace {
             project_groups: self
                 .project_groups
                 .iter()
-                .map(|group| {
-                    crate::persistence::model::SerializedProjectGroup::from_group(
+                .map(|group| crate::persistence::model::SerializedProjectGroup {
+                    workspace_id: self.group_workspace_id(&group.key, cx),
+                    ..crate::persistence::model::SerializedProjectGroup::from_group(
                         &group.key,
                         group.expanded,
                     )
@@ -2197,4 +2344,12 @@ impl Render for MultiWorkspace {
             cx,
         )
     }
+}
+
+/// Whether a project is its group's own, with the group's folders: a linked
+/// worktree's project or one that took other folders since has a saved
+/// workspace of its own, which isn't the group's.
+fn is_project_of_group(workspace: &Workspace, key: &ProjectGroupKey, cx: &App) -> bool {
+    workspace.project_group_key(cx) == *key
+        && PathList::new(&workspace.root_paths(cx)) == *key.path_list()
 }

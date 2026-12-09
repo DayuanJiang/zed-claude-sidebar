@@ -201,6 +201,12 @@ static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 fn main() {
     STARTUP_TIME.get_or_init(|| Instant::now());
 
+    // Removing an env var is only safe while no other thread can read the
+    // environment, which holds this early in `main`.
+    for name in claude_sidebar::INHERITED_SESSION_VARS {
+        unsafe { std::env::remove_var(name) };
+    }
+
     // If this process was re-executed as a Linux sandbox helper, run that mode
     // without returning. Must run before argument parsing: the wrapped command's
     // args are appended verbatim and would otherwise be misinterpreted as Zed's
@@ -587,6 +593,8 @@ fn main() {
         zed::init(cx);
         #[cfg(target_os = "macos")]
         zed::move_to_applications::init(cx);
+        #[cfg(target_os = "macos")]
+        zed::macos_permissions::init(cx);
         project::Project::init(&client, cx);
         debugger_ui::init(cx);
         debugger_tools::init(cx);
@@ -720,6 +728,7 @@ fn main() {
             false,
             cx,
         );
+        claude_sidebar::init(cx);
         zed::watch_user_agents_md(app_state.fs.clone(), cx);
 
         repl::init(app_state.fs.clone(), cx);
@@ -732,6 +741,7 @@ fn main() {
 
         editor::init(cx);
         image_viewer::init(cx);
+        pdf_viewer::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 
@@ -940,6 +950,15 @@ fn main() {
                 }
             }),
             Some(request) => {
+                // The last session's windows don't come back for folders or
+                // links to open; `zed` without folders brings them back, and
+                // the CLI's request tells which it is.
+                if !matches!(
+                    request.kind,
+                    Some(OpenRequestKind::CliConnection(_) | OpenRequestKind::FocusApp)
+                ) {
+                    workspace::mark_session_restored();
+                }
                 handle_open_request(request, app_state.clone(), cx);
                 Task::ready(())
             }
@@ -1425,6 +1444,9 @@ pub(crate) async fn restore_or_create_workspace(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
+    // Also when restoring fails: the windows that will come back are back.
+    workspace::mark_session_restoring();
+    let _restored = util::defer(workspace::mark_session_restore_ended);
     let kvp = cx.update(|cx| KeyValueStore::global(cx));
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
         let mut error_count = 0;
@@ -1453,11 +1475,18 @@ pub(crate) async fn restore_or_create_workspace(
                         .collect::<Vec<_>>();
                     let state = multi_workspace.state.clone();
                     async {
+                        // Two windows can show the same project; each comes
+                        // back as a window of its own, with its own saved
+                        // workspace.
                         let window = open_remote_project(
                             connection_options,
                             paths,
                             app_state.clone(),
-                            workspace::OpenOptions::default(),
+                            workspace::OpenOptions {
+                                workspace_matching: workspace::WorkspaceMatching::None,
+                                workspace_id: Some(multi_workspace.active_workspace.workspace_id),
+                                ..Default::default()
+                            },
                             cx,
                         )
                         .await?;
@@ -1634,6 +1663,7 @@ pub(crate) async fn restorable_workspace_locations(
         workspace::RestoreOnStartupBehavior::LastSession => {
             if let Some(last_session_id) = last_session_id {
                 let ordered = last_session_window_stack.is_some();
+                let window_stack = last_session_window_stack.clone();
 
                 let mut locations = workspace::last_session_workspace_locations(
                     &db,
@@ -1643,6 +1673,10 @@ pub(crate) async fn restorable_workspace_locations(
                 )
                 .await
                 .filter(|locations| !locations.is_empty());
+                if let Some(locations) = locations.as_mut() {
+                    let stack = window_stack.unwrap_or_default();
+                    cx.update(|cx| workspace::add_shown_workspaces(locations, &stack, cx));
+                }
 
                 // Since last_session_window_order returns the windows ordered front-to-back
                 // we need to open the window that was frontmost last.

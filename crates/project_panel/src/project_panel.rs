@@ -1176,6 +1176,10 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let folder_for_claude_sidebar = (is_dir && !is_collab).then(|| match &entry.canonical_path {
+                Some(canonical_path) => canonical_path.to_path_buf(),
+                None => worktree.absolutize(&entry.path),
+            });
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
@@ -1199,6 +1203,12 @@ impl ProjectPanel {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
                             })
                             .action("Open in Terminal", Box::new(OpenInTerminal))
+                            .when_some(folder_for_claude_sidebar, |menu, path| {
+                                menu.action(
+                                    "Open in Claude Sidebar",
+                                    Box::new(zed_actions::claude_sidebar::OpenFolder { path }),
+                                )
+                            })
                             .when(is_markdown, |menu| {
                                 menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                             })

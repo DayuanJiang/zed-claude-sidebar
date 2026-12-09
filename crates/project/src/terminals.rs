@@ -1,6 +1,6 @@
 use anyhow::Result;
 use collections::HashMap;
-use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 
 use futures::{FutureExt, future::Shared};
 use itertools::Itertools as _;
@@ -90,7 +90,8 @@ impl Project {
             });
         }
         let settings = TerminalSettings::get(settings_location, cx).clone();
-        let detect_venv = settings.detect_venv.as_option().is_some();
+        let detect_venv = settings.detect_venv.as_option().is_some()
+            && !spawn_task.without_python_activation;
 
         let terminal_mode = TerminalMode::task(spawn_task.clone());
 
@@ -154,55 +155,38 @@ impl Project {
             .await
             .unwrap_or_default();
 
+            let to_run = (!activation_script.is_empty()).then(|| {
+                format_task_for_activation(&spawn_task, shell_kind, &shell, path_style.is_windows())
+            });
+            env.extend(spawn_task.env.clone());
+            let remote_shell = match remote_client {
+                Some(remote_client) => {
+                    let command = match &to_run {
+                        Some(to_run) => {
+                            let separator = shell_kind.sequential_commands_separator();
+                            let activation_script =
+                                activation_script.join(&format!("{separator} "));
+                            let arg = format!("{activation_script}{separator} {to_run}");
+                            Some((shell.clone(), shell_kind.args_for_shell(true, arg)))
+                        }
+                        None => spawn_task
+                            .command
+                            .clone()
+                            .map(|command| (command, spawn_task.args.clone())),
+                    };
+                    Some(
+                        create_remote_shell(command, env.clone(), path.clone(), remote_client, cx)
+                            .await?,
+                    )
+                }
+                None => None,
+            };
+
             let builder = project
                 .update(cx, move |_, cx| {
-                    let format_to_run = |spawn_task: &SpawnInTerminal| {
-                        format_task_for_activation(
-                            spawn_task,
-                            shell_kind,
-                            &shell,
-                            path_style.is_windows(),
-                        )
-                    };
-
                     let (shell, env) = {
-                        let to_run =
-                            (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
-                        env.extend(spawn_task.env);
-                        match remote_client {
-                            Some(remote_client) => match activation_script.clone() {
-                                activation_script if !activation_script.is_empty() => {
-                                    let separator = shell_kind.sequential_commands_separator();
-                                    let activation_script =
-                                        activation_script.join(&format!("{separator} "));
-                                    let to_run = to_run.expect("activation command was formatted");
-
-                                    let arg = format!("{activation_script}{separator} {to_run}");
-                                    let args = shell_kind.args_for_shell(true, arg);
-                                    let shell = remote_client
-                                        .read(cx)
-                                        .shell()
-                                        .unwrap_or_else(get_default_system_shell);
-
-                                    create_remote_shell(
-                                        Some((&shell, &args)),
-                                        env,
-                                        path,
-                                        remote_client,
-                                        cx,
-                                    )?
-                                }
-                                _ => create_remote_shell(
-                                    spawn_task
-                                        .command
-                                        .as_ref()
-                                        .map(|command| (command, &spawn_task.args)),
-                                    env,
-                                    path,
-                                    remote_client,
-                                    cx,
-                                )?,
-                            },
+                        match remote_shell {
+                            Some(remote_shell) => remote_shell,
                             None => match activation_script.clone() {
                                 activation_script if !activation_script.is_empty() => {
                                     let separator = shell_kind.sequential_commands_separator();
@@ -281,12 +265,72 @@ impl Project {
         })
     }
 
+    /// The `ssh` command that runs `spawn_task` on this project's remote host,
+    /// built again, as `create_terminal_task` builds it for a new terminal:
+    /// the one a terminal ran points at the connection of that time, gone
+    /// after a reconnect. Toolchain activation is left out.
+    pub fn remote_task_shell(
+        &mut self,
+        spawn_task: SpawnInTerminal,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(Shell, HashMap<String, String>)>> {
+        let Some(remote_client) = self.remote_client.clone() else {
+            return Task::ready(Err(anyhow::anyhow!("the project is not on a remote host")));
+        };
+        let path: Option<Arc<Path>> = match &spawn_task.cwd {
+            Some(cwd) => Some(Arc::from(cwd.as_ref())),
+            None => self.active_project_directory(cx),
+        };
+        let mut settings_location = None;
+        if let Some(path) = path.as_ref()
+            && let Some((worktree, _)) = self.find_worktree(path, cx)
+        {
+            settings_location = Some(SettingsLocation {
+                worktree_id: worktree.read(cx).id(),
+                path: RelPath::empty(),
+            });
+        }
+        let settings_env = TerminalSettings::get(settings_location, cx).env.clone();
+        let shell = remote_client
+            .read(cx)
+            .shell()
+            .unwrap_or_else(get_default_system_shell);
+        let env_task =
+            self.resolve_directory_environment(&shell, path.clone(), Some(remote_client.clone()), cx);
+        cx.spawn(async move |_, cx| {
+            let mut env = env_task.await.unwrap_or_default();
+            env.extend(settings_env);
+            env.extend(spawn_task.env.clone());
+            create_remote_shell(
+                spawn_task
+                    .command
+                    .clone()
+                    .map(|command| (command, spawn_task.args.clone())),
+                env,
+                path,
+                remote_client,
+                cx,
+            )
+            .await
+        })
+    }
+
     pub fn create_terminal_shell(
         &mut self,
         cwd: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
-        self.create_terminal_shell_internal(cwd, false, cx)
+        self.create_terminal_shell_internal(cwd, false, true, cx)
+    }
+
+    /// [`Self::create_terminal_shell`] for a shell that starts as it is in a
+    /// folder with an active Python environment, without activating it.
+    pub fn create_terminal_shell_without_python_activation(
+        &mut self,
+        cwd: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        self.create_terminal_shell_internal(cwd, false, false, cx)
     }
 
     /// Creates a local terminal even if the project is remote.
@@ -303,7 +347,7 @@ impl Project {
             // Local project: use project directory like normal terminals
             self.active_project_directory(cx).map(|p| p.to_path_buf())
         };
-        self.create_terminal_shell_internal(working_directory, true, cx)
+        self.create_terminal_shell_internal(working_directory, true, true, cx)
     }
 
     /// Internal method for creating terminal shells.
@@ -313,6 +357,7 @@ impl Project {
         &mut self,
         cwd: Option<PathBuf>,
         force_local: bool,
+        python_activation: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let path = cwd.map(|p| Arc::from(&*p));
@@ -328,7 +373,7 @@ impl Project {
             });
         }
         let settings = TerminalSettings::get(settings_location, cx).clone();
-        let detect_venv = settings.detect_venv.as_option().is_some();
+        let detect_venv = settings.detect_venv.as_option().is_some() && python_activation;
         let local_path = if is_via_remote { None } else { path.clone() };
 
         // See create_terminal_task: scope the toolchain lookup to the
@@ -396,16 +441,14 @@ impl Project {
             .await
             .unwrap_or_default();
 
+            let (shell, env) = match remote_client {
+                Some(remote_client) => {
+                    create_remote_shell(None, env, path, remote_client, cx).await?
+                }
+                None => (settings.shell, env),
+            };
             let builder = project
                 .update(cx, move |_, cx| {
-                    let (shell, env) = {
-                        match remote_client {
-                            Some(remote_client) => {
-                                create_remote_shell(None, env, path, remote_client, cx)?
-                            }
-                            None => (settings.shell, env),
-                        }
-                    };
                     anyhow::Ok(TerminalBuilder::new(
                         local_path.map(|path| path.to_path_buf()),
                         TerminalMode::interactive(),
@@ -541,18 +584,28 @@ impl Project {
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
+            let remote_command = match &remote_client {
+                Some(remote_client) => Some(
+                    remote_client
+                        .read_with(cx, |remote_client, cx| {
+                            remote_client.build_command_through_files(
+                                Some(command.clone()),
+                                &args,
+                                &env,
+                                None,
+                                None,
+                                Interactive::Yes,
+                                cx,
+                            )
+                        })
+                        .await?,
+                ),
+                None => None,
+            };
 
-            project.update(cx, move |_, cx| {
-                match remote_client {
-                    Some(remote_client) => {
-                        let command_template = remote_client.read(cx).build_command(
-                            Some(command),
-                            &args,
-                            &env,
-                            None,
-                            None,
-                            Interactive::Yes,
-                        )?;
+            project.update(cx, move |_, _| {
+                match remote_command {
+                    Some(command_template) => {
                         let mut command = new_std_command(command_template.program);
                         command.args(command_template.args);
                         command.envs(command_template.env);
@@ -605,31 +658,38 @@ impl Project {
     }
 }
 
-fn create_remote_shell(
-    spawn_command: Option<(&String, &Vec<String>)>,
+/// The shell of a terminal on the project's host that runs `spawn_command`,
+/// or the login shell; its environment goes in a file on the host (see
+/// `remote::host_files`).
+async fn create_remote_shell(
+    spawn_command: Option<(String, Vec<String>)>,
     mut env: HashMap<String, String>,
     working_directory: Option<Arc<Path>>,
     remote_client: Entity<RemoteClient>,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<(Shell, HashMap<String, String>)> {
-    insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
-
     let (program, args) = match spawn_command {
-        Some((program, args)) => (Some(program.clone()), args),
-        None => (None, &Vec::new()),
+        Some((program, args)) => (Some(program), args),
+        None => (None, Vec::new()),
     };
-
-    let command = remote_client.read(cx).build_command(
-        program,
-        args.as_slice(),
-        &env,
-        working_directory.map(|path| path.display().to_string()),
-        None,
-        Interactive::Yes,
-    )?;
-
+    let (command, host) = cx.update(|cx| {
+        insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
+        let remote_client = remote_client.read(cx);
+        (
+            remote_client.build_command_through_files(
+                program,
+                &args,
+                &env,
+                working_directory.map(|path| path.display().to_string()),
+                None,
+                Interactive::Yes,
+                cx,
+            ),
+            remote_client.connection_options().display_name(),
+        )
+    });
+    let command = command.await?;
     log::debug!("Connecting to a remote server: {:?}", command.program);
-    let host = remote_client.read(cx).connection_options().display_name();
 
     Ok((
         Shell::WithArguments {

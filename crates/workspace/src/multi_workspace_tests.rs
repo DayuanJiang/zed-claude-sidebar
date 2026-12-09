@@ -15,6 +15,9 @@ fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
         cx.set_global(settings_store);
+        // A database of its own: in the shared one, a test reading while
+        // another writes can find its tables locked.
+        cx.set_global(db::AppDatabase::test_new());
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         DisableAiSettings::register(cx);
     });
@@ -490,6 +493,28 @@ async fn test_project_group_keys_duplicate_not_added(cx: &mut TestAppContext) {
             1,
             "duplicate key should not be added when a workspace with the same root is inserted"
         );
+    });
+}
+
+#[gpui::test]
+async fn test_the_newest_project_of_a_folder_is_found(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
+    let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
+    // Another project of the folder, as one that took the place of the
+    // first, which stays in the window for its unsaved changes.
+    let project_a2 = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
+    let newer = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project_a2, window, cx)
+    });
+    multi_workspace.read_with(cx, |mw, cx| {
+        assert_eq!(mw.workspaces().count(), 2);
+        let found = mw.workspace_for_paths(&PathList::new(&["/root_a"]), None, cx);
+        assert_eq!(found.map(|found| found.entity_id()), Some(newer.entity_id()));
     });
 }
 
@@ -1730,4 +1755,741 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
             "a disconnected workspace should not be selected as a fallback"
         );
     });
+}
+
+#[gpui::test]
+async fn test_ssh_project_groups_keep_their_saved_workspaces(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project-a", json!({})).await;
+
+    let project_a = Project::test(fs, ["/project-a".as_ref()], cx).await;
+    let remote_paths = vec![PathBuf::from("/remote/project")];
+    let host = RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: 1 });
+    let remote_key = ProjectGroupKey::new(Some(host.clone()), PathList::new(&remote_paths));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.restore_project_groups(
+            vec![SerializedProjectGroupState {
+                key: remote_key.clone(),
+                expanded: true,
+            }],
+            cx,
+        );
+        multi_workspace.remember_group_workspaces([(remote_key.clone(), WorkspaceId(22))]);
+
+        // Another window doesn't take it while this one hasn't opened it.
+        assert_eq!(
+            multi_workspace.waiting_group_workspaces(cx),
+            [WorkspaceId(22)]
+        );
+        // Opening the group in this window gets it back, also a second time.
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &remote_paths, cx),
+            Some(WorkspaceId(22))
+        );
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &remote_paths, cx),
+            Some(WorkspaceId(22))
+        );
+        // One that takes the place of a project whose server ended comes
+        // first, once.
+        multi_workspace.reopen_with_saved_workspace(remote_paths.clone(), WorkspaceId(7));
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &remote_paths, cx),
+            Some(WorkspaceId(7))
+        );
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &remote_paths, cx),
+            Some(WorkspaceId(22))
+        );
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &[PathBuf::from("/remote/other")], cx),
+            None
+        );
+
+        // Another folder opening first leaves it waiting, and no other
+        // window takes it meanwhile.
+        multi_workspace.reopen_with_saved_workspace(remote_paths.clone(), WorkspaceId(8));
+        assert_eq!(
+            multi_workspace.waiting_group_workspaces(cx),
+            [WorkspaceId(22), WorkspaceId(8)]
+        );
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &[PathBuf::from("/remote/other")], cx),
+            None
+        );
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &remote_paths, cx),
+            Some(WorkspaceId(8))
+        );
+
+        // A local project group has its own too, and one no longer in the
+        // window keeps none.
+        let local_paths = vec![PathBuf::from("/local/project")];
+        let local_key = ProjectGroupKey::new(None, PathList::new(&local_paths));
+        let gone_key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/local/gone")]));
+        multi_workspace.restore_project_groups(
+            vec![SerializedProjectGroupState {
+                key: local_key.clone(),
+                expanded: true,
+            }],
+            cx,
+        );
+        multi_workspace.remember_group_workspaces([
+            (local_key, WorkspaceId(44)),
+            (gone_key, WorkspaceId(55)),
+        ]);
+        let mut waiting = multi_workspace.waiting_group_workspaces(cx);
+        waiting.sort();
+        assert_eq!(waiting, [WorkspaceId(22), WorkspaceId(44)]);
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(None, &local_paths, cx),
+            Some(WorkspaceId(44))
+        );
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(Some(&host), &local_paths, cx),
+            None
+        );
+
+        // A saved workspace a project of the window has now, as one whose
+        // group took other folders since, isn't given out again.
+        let project_a_paths = vec![PathBuf::from("/project-a")];
+        let project_a_key = ProjectGroupKey::new(None, PathList::new(&project_a_paths));
+        multi_workspace
+            .workspace()
+            .clone()
+            .update(cx, |workspace, _| workspace.set_database_id(WorkspaceId(66)));
+        multi_workspace.remember_group_workspaces([(project_a_key, WorkspaceId(66))]);
+        assert_eq!(
+            multi_workspace.take_saved_workspace_for(None, &project_a_paths, cx),
+            None
+        );
+    });
+}
+
+/// Two new windows of a folder opening at the same time, whose reads of a
+/// place both find the one saved workspace a closed window left: the second
+/// claim fails, and that window reads again and takes no other's place.
+#[gpui::test]
+async fn test_two_new_windows_at_once_take_different_places(cx: &mut TestAppContext) {
+    init_test(cx);
+    let host = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+        host: "two-at-once-host".into(),
+        ..Default::default()
+    });
+    let folder = PathBuf::from("/two-at-once");
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let id = db.next_id().await.unwrap();
+    db.save_workspace(SerializedWorkspace {
+        id,
+        paths: PathList::new(std::slice::from_ref(&folder)),
+        identity_paths: None,
+        location: SerializedWorkspaceLocation::Remote(host.clone()),
+        center_group: Default::default(),
+        window_bounds: None,
+        bookmarks: Default::default(),
+        breakpoints: Default::default(),
+        display: None,
+        docks: Default::default(),
+        centered_layout: false,
+        session_id: None,
+        window_id: None,
+        user_toolchains: Default::default(),
+        recent_navigation_history: Default::default(),
+    })
+    .await;
+    let place = |cx: &mut TestAppContext| {
+        cx.spawn({
+            let host = host.clone();
+            let folder = folder.clone();
+            async move |mut cx| {
+                claim_remote_workspace_place(host, std::slice::from_ref(&folder), None, &mut cx)
+                    .await
+                    .unwrap()
+            }
+        })
+    };
+    let first = place(cx);
+    let second = place(cx);
+    let (first_position, first_place) = first.await;
+    let (second_position, second_place) = second.await;
+    assert_eq!(first_position.workspace_id, Some(id));
+    assert!(first_place.is_held());
+    assert_eq!(second_position.workspace_id, None);
+    drop((first_place, second_place));
+}
+
+/// The place a new window holds while it connects goes over to the window's
+/// own project without a gap, and stays held while the project tries again;
+/// another window's project doesn't get it.
+#[gpui::test]
+async fn test_a_new_windows_project_takes_over_the_place_it_holds(cx: &mut TestAppContext) {
+    init_test(cx);
+    let host = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+        host: "lend-test-host".into(),
+        ..Default::default()
+    });
+    let folder = PathBuf::from("/lend-test");
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    // A window of the folder that closed left its saved workspace.
+    let id = db.next_id().await.unwrap();
+    db.save_workspace(SerializedWorkspace {
+        id,
+        paths: PathList::new(std::slice::from_ref(&folder)),
+        identity_paths: None,
+        location: SerializedWorkspaceLocation::Remote(host.clone()),
+        center_group: Default::default(),
+        window_bounds: None,
+        bookmarks: Default::default(),
+        breakpoints: Default::default(),
+        display: None,
+        docks: Default::default(),
+        centered_layout: false,
+        session_id: None,
+        window_id: None,
+        user_toolchains: Default::default(),
+        recent_navigation_history: Default::default(),
+    })
+    .await;
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs.clone(), [], cx).await;
+    let other_project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let other = cx.add_window(|window, cx| MultiWorkspace::test_new(other_project, window, cx));
+    let open = cx
+        .update(|cx| {
+            remote_workspace_position_from_db(host.clone(), std::slice::from_ref(&folder), None, cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(open.workspace_id, Some(id));
+    let mut place = cx.update(|cx| claim_saved_workspace_place(&open, cx));
+    assert!(place.is_held());
+    place.lend_to(window);
+    let opening = cx.update(|cx| OpeningWorkspaces::global(cx));
+    let own = async |window, cx: &mut TestAppContext| {
+        own_remote_workspace(
+            host.clone(),
+            std::slice::from_ref(&folder),
+            Some(id),
+            window,
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap()
+    };
+    let (elsewhere, _, elsewhere_claim) = own(other, cx).await;
+    assert_ne!(elsewhere, id);
+    drop(elsewhere_claim);
+    let (taken, serialized, claim) = own(window, cx).await;
+    assert_eq!(taken, id);
+    assert!(serialized.is_some());
+    // Another open in the window meanwhile, as from its sidebar over the
+    // same connection, takes a workspace of its own.
+    let (second, _, second_claim) = own(window, cx).await;
+    assert_ne!(second, id);
+    drop(second_claim);
+    // The open failed: its claim goes, and the window keeps the place for
+    // the next try.
+    drop(claim);
+    assert!(opening.contains(&id));
+    let (again, _, claim) = own(window, cx).await;
+    assert_eq!(again, id);
+    // This time the project opened: it is in the window with the saved
+    // workspace and its claim went, while the window still lends the place;
+    // a later open in the window takes another one.
+    window
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace
+                .workspace()
+                .update(cx, |workspace, _| workspace.set_database_id(id));
+        })
+        .unwrap();
+    drop(claim);
+    let (after, _, after_claim) = own(window, cx).await;
+    assert_ne!(after, id);
+    drop(after_claim);
+    drop(place);
+    assert!(!opening.contains(&id));
+}
+
+/// A second open of a folder in a window whose project shows a saved
+/// workspace of it, as "Open in Claude Sidebar" while a click's open of the
+/// folder went first, takes another: one for both would save over each
+/// other.
+#[gpui::test]
+async fn test_a_second_open_in_a_window_takes_no_workspace_its_project_shows(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let host = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+        host: "second-open-test-host".into(),
+        ..Default::default()
+    });
+    let folder = PathBuf::from("/second-open-test");
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let id = db.next_id().await.unwrap();
+    db.save_workspace(SerializedWorkspace {
+        id,
+        paths: PathList::new(std::slice::from_ref(&folder)),
+        identity_paths: None,
+        location: SerializedWorkspaceLocation::Remote(host.clone()),
+        center_group: Default::default(),
+        window_bounds: None,
+        bookmarks: Default::default(),
+        breakpoints: Default::default(),
+        display: None,
+        docks: Default::default(),
+        centered_layout: false,
+        session_id: None,
+        window_id: None,
+        user_toolchains: Default::default(),
+        recent_navigation_history: Default::default(),
+    })
+    .await;
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    // The first open is done: its project shows the saved workspace, and its
+    // claim went.
+    window
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace
+                .workspace()
+                .update(cx, |workspace, _| workspace.set_database_id(id));
+        })
+        .unwrap();
+    let (second, _, claim) = own_remote_workspace(
+        host.clone(),
+        std::slice::from_ref(&folder),
+        None,
+        window,
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(second, id);
+    drop(claim);
+    // An open that replaces the project, as from the recent projects while
+    // it connects again, takes its saved workspace, also when its connection
+    // came back meanwhile.
+    window
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace
+                .workspace()
+                .update(cx, |workspace, _| workspace.hand_over_saved_workspace(true));
+        })
+        .unwrap();
+    let (replacing, _, _claim) = own_remote_workspace(
+        host.clone(),
+        std::slice::from_ref(&folder),
+        Some(id),
+        window,
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replacing, id);
+}
+
+/// The same for a local folder: a second open of it in a window whose
+/// project shows the folder's saved workspace takes another.
+#[gpui::test]
+async fn test_a_second_local_open_in_a_window_takes_no_workspace_its_project_shows(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    fs.insert_tree(path!("/second-local"), json!({ "file.txt": "" }))
+        .await;
+    let folder = PathBuf::from(path!("/second-local"));
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let id = db.next_id().await.unwrap();
+    db.save_workspace(SerializedWorkspace {
+        id,
+        paths: PathList::new(std::slice::from_ref(&folder)),
+        identity_paths: None,
+        location: SerializedWorkspaceLocation::Local,
+        center_group: Default::default(),
+        window_bounds: None,
+        bookmarks: Default::default(),
+        breakpoints: Default::default(),
+        display: None,
+        docks: Default::default(),
+        centered_layout: false,
+        session_id: None,
+        window_id: None,
+        user_toolchains: Default::default(),
+        recent_navigation_history: Default::default(),
+    })
+    .await;
+    let project = Project::test(app_state.fs.clone(), [folder.as_path()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    // The first open is done: its project shows the saved workspace, and its
+    // claim went.
+    window
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace
+                .workspace()
+                .update(cx, |workspace, _| workspace.set_database_id(id));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let second = cx
+        .update(|cx| {
+            Workspace::new_local(
+                vec![folder.clone()],
+                app_state,
+                Some(window),
+                None,
+                None,
+                OpenMode::Add,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let second_id = second.workspace.read_with(cx, |workspace, _| workspace.database_id());
+    assert_ne!(second_id, Some(id));
+}
+
+/// A dead project kept for its unsaved changes next to the one that took
+/// its saved workspace has none; the group's saved workspace is the other's.
+#[gpui::test]
+async fn test_a_project_group_saves_the_workspace_its_live_project_has(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project-a", json!({})).await;
+    let dead = Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
+    let replacement = Project::test(fs, ["/project-a".as_ref()], cx).await;
+    let key = dead.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(dead, window, cx));
+    multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+    cx.run_until_parked();
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        let dead = multi_workspace.workspace().clone();
+        dead.update(cx, |workspace, _| workspace.forget_database_id());
+        let replacement = multi_workspace.test_add_workspace(replacement, window, cx);
+        replacement.update(cx, |workspace, _| workspace.set_database_id(WorkspaceId(77)));
+        assert_eq!(multi_workspace.workspaces().next(), Some(&dead));
+        assert_eq!(multi_workspace.workspaces().count(), 2);
+        assert_eq!(
+            multi_workspace.group_workspace_id(&key, cx),
+            Some(WorkspaceId(77))
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_restored_project_groups_are_told(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project-a", json!({})).await;
+
+    let project_a = Project::test(fs, ["/project-a".as_ref()], cx).await;
+    let key_a = project_a.read_with(cx, |project, cx| project.project_group_key(cx));
+    let remote_key = ProjectGroupKey::new(
+        Some(RemoteConnectionOptions::Mock(
+            remote::MockConnectionOptions { id: 1 },
+        )),
+        PathList::new(&[PathBuf::from("/remote/project")]),
+    );
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|_, cx| {
+        let changes = changes.clone();
+        cx.subscribe(&multi_workspace, move |_, event: &MultiWorkspaceEvent, _| {
+            if matches!(event, MultiWorkspaceEvent::ProjectGroupsChanged) {
+                changes.set(changes.get() + 1);
+            }
+        })
+    });
+    let groups = || {
+        vec![
+            SerializedProjectGroupState {
+                key: key_a.clone(),
+                expanded: true,
+            },
+            SerializedProjectGroupState {
+                key: remote_key.clone(),
+                expanded: true,
+            },
+        ]
+    };
+
+    // A group that came back is told, as one you remove later is.
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.restore_project_groups(groups(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(changes.get(), 1);
+
+    // The same groups again change nothing.
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.restore_project_groups(groups(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(changes.get(), 1);
+}
+
+/// A new window of an SSH folder that another window shows takes its
+/// position from a saved workspace of its own, not from that window's.
+#[gpui::test]
+async fn test_a_new_ssh_window_doesnt_take_another_windows_position(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let host = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+        host: "position-test-host".into(),
+        ..Default::default()
+    });
+    let folder = PathBuf::from("/position-test");
+    let db = cx.update(|_, cx| WorkspaceDb::global(cx));
+    let id = db.next_id().await.unwrap();
+    let bounds = gpui::WindowBounds::Windowed(gpui::Bounds {
+        origin: gpui::point(gpui::px(123.), gpui::px(45.)),
+        size: gpui::size(gpui::px(678.), gpui::px(456.)),
+    });
+    db.save_workspace(SerializedWorkspace {
+        id,
+        paths: PathList::new(std::slice::from_ref(&folder)),
+        identity_paths: None,
+        location: SerializedWorkspaceLocation::Remote(host.clone()),
+        center_group: Default::default(),
+        window_bounds: None,
+        bookmarks: Default::default(),
+        breakpoints: Default::default(),
+        display: None,
+        docks: Default::default(),
+        centered_layout: false,
+        session_id: None,
+        window_id: None,
+        user_toolchains: Default::default(),
+        recent_navigation_history: Default::default(),
+    })
+    .await;
+    // From outside the window, as Zed asks before it opens a new one.
+    let position = |cx: &mut VisualTestContext| {
+        TestAppContext::update(cx, |cx| {
+            remote_workspace_position_from_db(host.clone(), std::slice::from_ref(&folder), None, cx)
+        })
+    };
+    db.set_window_open_status(id, SerializedWindowBounds(bounds), uuid::Uuid::new_v4(), None)
+        .await
+        .unwrap();
+    // No window shows it: the new window opens with it, where it was.
+    let open = position(cx).await.unwrap();
+    assert_eq!(open.window_bounds, Some(bounds));
+    // Another window shows it.
+    let workspace = multi_workspace.read_with(cx, |multi_workspace, _| {
+        multi_workspace.workspace().clone()
+    });
+    workspace.update(cx, |workspace, _| workspace.set_database_id(id));
+    let open = position(cx).await.unwrap();
+    assert_ne!(open.window_bounds, Some(bounds));
+}
+
+/// A new SSH window takes no place another new window of the folder took
+/// while it connects, nor, while the last session's windows come back, the
+/// place of one of theirs.
+#[gpui::test]
+async fn test_a_new_ssh_window_takes_no_place_another_window_will_have(cx: &mut TestAppContext) {
+    let app_state = cx.update(AppState::test);
+    app_state.session.update(cx, |session, _| {
+        session.replace_session_for_test(session::Session::test_with_old_session(
+            "last-session".into(),
+        ))
+    });
+    cx.update(|cx| AppState::set_global(app_state, cx));
+    init_test(cx);
+    let host = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+        host: "place-test-host".into(),
+        ..Default::default()
+    });
+    let folder = PathBuf::from("/place-test");
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let save = async |session_id: Option<&str>, x: f32| {
+        let id = db.next_id().await.unwrap();
+        db.save_workspace(SerializedWorkspace {
+            id,
+            paths: PathList::new(std::slice::from_ref(&folder)),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Remote(host.clone()),
+            center_group: Default::default(),
+            window_bounds: None,
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            display: None,
+            docks: Default::default(),
+            centered_layout: false,
+            session_id: session_id.map(str::to_owned),
+            window_id: None,
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        })
+        .await;
+        let bounds = gpui::WindowBounds::Windowed(gpui::Bounds {
+            origin: gpui::point(gpui::px(x), gpui::px(45.)),
+            size: gpui::size(gpui::px(678.), gpui::px(456.)),
+        });
+        db.set_window_open_status(id, SerializedWindowBounds(bounds), uuid::Uuid::new_v4(), None)
+            .await
+            .unwrap();
+        (id, bounds)
+    };
+    // A window of the last session, which hasn't come back yet, and one a
+    // closed window left (saved last, as each save of the folder deletes
+    // those).
+    let (coming_back, coming_back_bounds) = save(Some("last-session"), 321.).await;
+    let (closed_window, closed_bounds) = save(None, 123.).await;
+    let position = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            remote_workspace_position_from_db(host.clone(), std::slice::from_ref(&folder), None, cx)
+        })
+    };
+    let open = position(cx).await.unwrap();
+    assert_ne!(open.window_bounds, Some(coming_back_bounds));
+    assert_eq!(open.window_bounds, Some(closed_bounds));
+    assert_eq!(open.workspace_id, Some(closed_window));
+    assert_ne!(open.workspace_id, Some(coming_back));
+    // The new window connects; a second one takes another place.
+    let place = cx.update(|cx| claim_saved_workspace_place(&open, cx));
+    let second = position(cx).await.unwrap();
+    assert_ne!(second.window_bounds, Some(closed_bounds));
+    assert_eq!(second.workspace_id, None);
+    drop(place);
+    let third = position(cx).await.unwrap();
+    assert_eq!(third.workspace_id, Some(closed_window));
+}
+
+/// Two projects of one folder in one window, as when two opens of the folder
+/// ran at once: a save of one, which runs while its window is updated, keeps
+/// the other's saved workspace.
+#[gpui::test]
+async fn test_a_save_keeps_the_saved_workspace_of_another_project_in_its_window(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/twin"), json!({ "a.txt": "" })).await;
+    let first = Project::test(fs.clone(), [path!("/twin").as_ref()], cx).await;
+    let second = Project::test(fs, [path!("/twin").as_ref()], cx).await;
+    let (multi_workspace, cx) = setup_multi_workspace(&[first, second], cx);
+    let workspaces = multi_workspace.read_with(cx, |multi_workspace, _| {
+        multi_workspace.workspaces().cloned().collect::<Vec<_>>()
+    });
+    assert_eq!(workspaces.len(), 2);
+    let db = cx.update(|_, cx| WorkspaceDb::global(cx));
+    let mut ids = Vec::new();
+    for workspace in &workspaces {
+        let id = db.next_id().await.unwrap();
+        workspace.update(cx, |workspace, _| {
+            workspace.set_database_id(id);
+            // One Zed has one session.
+            workspace.session_id = Some("one-session".to_string());
+        });
+        ids.push(id);
+    }
+    for workspace in workspaces.iter().rev() {
+        let save = multi_workspace.update_in(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.serialize_workspace_internal(window, cx)
+            })
+        });
+        save.await;
+        cx.run_until_parked();
+    }
+    assert!(db.workspace_for_id(ids[0]).is_some());
+    assert!(
+        db.workspace_for_id(ids[1]).is_some(),
+        "the other project's saved workspace stays"
+    );
+}
+
+/// A project that opens behind the one in front (`OpenMode::Add`), as the
+/// Claude sidebar opens the projects whose tabs from last time wait, leaves
+/// the keys where they are while its saved pane and items come back. Until
+/// 2026-11-19 each restored item and then the restored pane took them,
+/// though nothing of that project is drawn, and what you typed went nowhere.
+#[gpui::test]
+async fn test_a_project_opened_behind_leaves_the_keys(cx: &mut TestAppContext) {
+    init_test(cx);
+    use crate::persistence::model::{SerializedItem, SerializedPane, SerializedPaneGroup};
+    cx.update(|cx| crate::register_serializable_item::<TestItem>(cx));
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    fs.insert_tree(path!("/in-front"), json!({ "file.txt": "" }))
+        .await;
+    fs.insert_tree(path!("/behind"), json!({ "file.txt": "" }))
+        .await;
+    let behind = PathBuf::from(path!("/behind"));
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let id = db.next_id().await.unwrap();
+    db.save_workspace(SerializedWorkspace {
+        id,
+        paths: PathList::new(std::slice::from_ref(&behind)),
+        identity_paths: None,
+        location: SerializedWorkspaceLocation::Local,
+        center_group: SerializedPaneGroup::Pane(SerializedPane::new(
+            vec![SerializedItem::new("TestItem", 5, true, false)],
+            true,
+            0,
+        )),
+        window_bounds: None,
+        bookmarks: Default::default(),
+        breakpoints: Default::default(),
+        display: None,
+        docks: Default::default(),
+        centered_layout: false,
+        session_id: None,
+        window_id: None,
+        user_toolchains: Default::default(),
+        recent_navigation_history: Default::default(),
+    })
+    .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/in-front").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    // You type in the project in front.
+    let (in_front, keys) = window
+        .update(cx, |multi_workspace, window, cx| {
+            let in_front = multi_workspace.workspace().clone();
+            let pane = in_front.read(cx).active_pane().read(cx).focus_handle(cx);
+            window.focus(&pane, cx);
+            (in_front, pane)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let opened = cx
+        .update(|cx| {
+            Workspace::new_local_with_saved_workspace(
+                vec![behind.clone()],
+                Some(id),
+                app_state,
+                Some(window),
+                None,
+                None,
+                OpenMode::Add,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |multi_workspace, window, cx| {
+            let restored = opened.workspace.read(cx).active_pane().read(cx).items_len();
+            assert_eq!(restored, 1, "the saved item came back");
+            assert!(multi_workspace.workspace() == &in_front);
+            assert!(keys.is_focused(window));
+        })
+        .unwrap();
 }

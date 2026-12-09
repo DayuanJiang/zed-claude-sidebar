@@ -26,6 +26,9 @@ members = [
     "crates/call",
     "crates/call_hierarchy",
     "crates/channel",
+    "crates/claude_index",
+    "crates/claude_sessions",
+    "crates/claude_sidebar",
     "crates/cli",
     "crates/client",
     "crates/clock",
@@ -157,6 +160,7 @@ members = [
     "crates/outline_panel",
     "crates/path",
     "crates/paths",
+    "crates/pdf_viewer",
     "crates/picker",
     "crates/picker_preview",
     "crates/platform_title_bar",
@@ -241,6 +245,7 @@ members = [
     "crates/zed_actions",
     "crates/zed_credentials_provider",
     "crates/zed_env_vars",
+    "crates/zed_term",
     "crates/zeta_prompt",
     "crates/zlog",
     "crates/zlog_settings",
@@ -265,6 +270,7 @@ members = [
     "tooling/xtask",
 ]
 default-members = ["crates/zed"]
+exclude = ["vendor"]
 
 [workspace.package]
 publish = false
@@ -299,6 +305,9 @@ buffer_diff = { path = "crates/buffer_diff" }
 call = { path = "crates/call" }
 call_hierarchy = { path = "crates/call_hierarchy" }
 channel = { path = "crates/channel" }
+claude_index = { path = "crates/claude_index" }
+claude_sessions = { path = "crates/claude_sessions" }
+claude_sidebar = { path = "crates/claude_sidebar" }
 cli = { path = "crates/cli" }
 client = { path = "crates/client" }
 clock = { path = "crates/clock" }
@@ -425,6 +434,7 @@ outline = { path = "crates/outline" }
 outline_panel = { path = "crates/outline_panel" }
 path = { path = "crates/path" }
 paths = { path = "crates/paths" }
+pdf_viewer = { path = "crates/pdf_viewer" }
 perf = { path = "tooling/perf" }
 picker = { path = "crates/picker" }
 picker_preview = { path = "crates/picker_preview" }
@@ -520,7 +530,8 @@ accesskit_unix = "0.22"
 accesskit_windows = "0.34"
 agent-client-protocol = { version = "=2.2.0", features = ["unstable"] }
 aho-corasick = "1.1"
-alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev = "4c129667ce56611becdc82de6e28218c80e2e88f" }
+# A copy of zed-industries/alacritty 4c129667 with read-only getters for zed-term.
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 any_vec = "0.14"
 anyhow = "1.0.86"
 arc-swap = "1.9.0"
@@ -743,6 +754,14 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSUndoManager",
     "NSValue",
     "objc2-core-foundation",
+    "std",
+] }
+objc2-pdf-kit = { version = "=0.3.2", default-features = false, features = [
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "PDFDocument",
+    "PDFPage",
+    "PDFSelection",
     "std",
 ] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = [
@@ -999,6 +1018,8 @@ features = [
 ]
 
 [patch.crates-io]
+# vte 0.15.0 with `Processor::is_ground` for zed-term snapshots.
+vte = { path = "vendor/vte" }
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar
 # constants type-incompatible with `tree_sitter::Language`.
@@ -1090,6 +1111,7 @@ notifications = { codegen-units = 1 }
 ollama = { codegen-units = 1 }
 outline = { codegen-units = 1 }
 paths = { codegen-units = 1 }
+pdf_viewer = { codegen-units = 1 }
 prettier = { codegen-units = 1 }
 project_symbols = { codegen-units = 1 }
 refineable = { codegen-units = 1 }
@@ -1118,6 +1140,14 @@ inherits = "release"
 debug = "full"
 lto = false
 codegen-units = 16
+
+# Local fork build: optimized, but quick to rebuild
+[profile.release-local]
+inherits = "release"
+debug = false
+lto = false
+codegen-units = 16
+incremental = true
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "allow" }

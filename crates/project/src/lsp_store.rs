@@ -5344,6 +5344,11 @@ impl LspStore {
                 .detach();
             }
         } else if let Some((upstream_client, upstream_project_id)) = self.upstream_client() {
+            // The host doesn't know a buffer that only this side has, such
+            // as the text of a message box.
+            if self.buffer_store.read(cx).get(buffer_id).is_none() {
+                return handle;
+            }
             let buffer_id = buffer.read(cx).remote_id().to_proto();
             cx.background_spawn(async move {
                 upstream_client

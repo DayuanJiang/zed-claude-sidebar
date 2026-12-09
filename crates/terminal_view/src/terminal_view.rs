@@ -1,4 +1,6 @@
+mod input_box;
 mod persistence;
+pub mod remote_upload;
 pub mod terminal_element;
 pub mod terminal_panel;
 mod terminal_path_like_target;
@@ -16,7 +18,9 @@ use gpui::{
 };
 use menu;
 use persistence::TerminalDb;
-use project::{Project, ProjectEntryId, search::SearchQuery};
+use project::{Project, ProjectEntryId, ProjectPath, search::SearchQuery};
+use remote::RemoteClient;
+use remote_upload::Upload;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
@@ -39,6 +43,8 @@ use terminal::{
     TerminalBounds, ToggleViMode,
     terminal_settings::{CursorShape, TerminalSettings},
 };
+pub use input_box::{BottomClip, DroppedFiles, InputArea};
+use input_box::InputBox;
 use terminal_element::TerminalElement;
 use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
@@ -50,11 +56,12 @@ use ui::{
 };
 use util::ResultExt;
 use workspace::{
-    CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
+    CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane, Toast,
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
     },
+    notifications::NotificationId,
     register_serializable_item,
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
@@ -97,6 +104,15 @@ actions!(
     [
         /// Reruns the last executed task in the terminal.
         RerunTask,
+        /// Shows or hides a text box below the terminal. You type in it
+        /// locally, with edit predictions, and Enter sends the text to the
+        /// terminal in one go.
+        ToggleInputBox,
+        /// Sends the text of the terminal's input box to the terminal,
+        /// followed by Enter.
+        SendInput,
+        /// Moves the focus between the terminal and its input box.
+        ToggleInputFocus,
     ]
 );
 
@@ -157,6 +173,27 @@ pub struct TerminalView {
     self_handle: WeakEntity<Self>,
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
+    input_box: Option<InputBox>,
+    bottom_clip: BottomClip,
+    /// The clip's `extra_rows` when the terminal was last drawn.
+    sized_with_extra_rows: usize,
+    /// Whether what shows below the terminal was there when it was last
+    /// drawn, taking its height.
+    sized_with_input: bool,
+    rows_above_input: Vec<SharedString>,
+    /// See [`TerminalView::set_raised_rows`].
+    raised_rows: usize,
+    /// You typed into the terminal, or moved there with Ctrl+G, since it got
+    /// the focus; a click alone leaves the hidden rows hidden.
+    using_terminal_input: bool,
+    /// The mouse button went down on the terminal and the keys stayed with
+    /// the input area ([`InputArea::on_click`]): until the button is up the
+    /// terminal follows the pointer as if it had the keys, so the drag
+    /// selects.
+    pub(crate) pressed_without_keys: bool,
+    /// What the terminal shows is covered while this runs, see
+    /// [`Self::cover_content`].
+    content_cover: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
 }
@@ -207,10 +244,21 @@ impl EventEmitter<ItemEvent> for TerminalView {}
 impl EventEmitter<SearchEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
+    /// An input area below the terminal, such as a Claude tab's message box,
+    /// takes the keys when the tab gets the focus.
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        match &self.input_box {
+            Some(InputBox::Area {
+                area,
+                hidden: false,
+            }) => area.focus_handle.clone(),
+            _ => self.focus_handle.clone(),
+        }
     }
 }
+
+/// Names the toast shown when a file couldn't be sent to an SSH host.
+struct RemoteUploadFailed;
 
 impl TerminalView {
     ///Create a new Terminal in the current working directory or the user's home directory
@@ -305,6 +353,15 @@ impl TerminalView {
             self_handle: cx.entity().downgrade(),
             rename_editor: None,
             rename_editor_subscription: None,
+            input_box: None,
+            bottom_clip: BottomClip::default(),
+            sized_with_extra_rows: 0,
+            sized_with_input: false,
+            rows_above_input: Vec::new(),
+            raised_rows: 0,
+            using_terminal_input: false,
+            pressed_without_keys: false,
+            content_cover: None,
             _subscriptions: subscriptions,
             _terminal_subscriptions: terminal_subscriptions,
         }
@@ -424,6 +481,7 @@ impl TerminalView {
             self.terminal.update(cx, |term, _| {
                 term.input(text.to_string().into_bytes());
             });
+            self.show_terminal_input(cx);
         }
     }
 
@@ -953,13 +1011,33 @@ impl TerminalView {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return;
         };
+        if let Some(text) = clipboard.text()
+            && !matches!(
+                clipboard.entries().first(),
+                Some(ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_))
+            )
+            && self
+                .input_area_text_handler()
+                .is_some_and(|on_text| on_text(&text, window, cx))
+        {
+            return;
+        }
+        self.show_terminal_input(cx);
 
         match clipboard.entries().first() {
             Some(ClipboardEntry::Image(image)) if !image.bytes.is_empty() => {
-                self.forward_ctrl_v(cx);
+                if let Some(client) = self.remote_client(cx) {
+                    self.send_image_to_host(client, image, window, cx);
+                } else {
+                    self.forward_ctrl_v(cx);
+                }
             }
             Some(ClipboardEntry::ExternalPaths(paths)) => {
-                self.add_paths_to_terminal(paths.paths(), window, cx);
+                if let Some(client) = self.remote_client(cx) {
+                    self.send_files_to_host(client, paths.paths().to_vec(), window, cx);
+                } else {
+                    self.add_paths_to_terminal(paths.paths(), window, cx);
+                }
             }
             _ => {
                 if let Some(text) = clipboard.text() {
@@ -983,7 +1061,7 @@ impl TerminalView {
     }
 
     ///Attempt to paste the clipboard text into the terminal
-    fn paste_text(&mut self, _: &PasteText, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste_text(&mut self, _: &PasteText, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;
         }
@@ -992,8 +1070,15 @@ impl TerminalView {
         };
 
         if let Some(text) = clipboard.text() {
+            if self
+                .input_area_text_handler()
+                .is_some_and(|on_text| on_text(&text, window, cx))
+            {
+                return;
+            }
             self.terminal
                 .update(cx, |terminal, _cx| terminal.paste(&text));
+            self.show_terminal_input(cx);
         }
     }
 
@@ -1005,6 +1090,136 @@ impl TerminalView {
         });
     }
 
+    /// The connection of the SSH host this terminal runs on, if any.
+    fn remote_client(&self, cx: &App) -> Option<Entity<RemoteClient>> {
+        self.project.upgrade()?.read(cx).remote_client()
+    }
+
+    /// Whether the keystroke is the plain Ctrl+V a TUI program reads as
+    /// "paste the clipboard image".
+    fn is_ctrl_v(keystroke: &Keystroke) -> bool {
+        let modifiers = keystroke.modifiers;
+        keystroke.key == "v"
+            && modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+            && !modifiers.function
+    }
+
+    /// A program on an SSH host can't read this machine's clipboard, so the
+    /// image goes to the host and the program gets its path there, pasted
+    /// the way a path pasted by hand would be. Claude Code takes such a path
+    /// as an image attachment.
+    fn send_image_to_host(
+        &self,
+        client: Entity<RemoteClient>,
+        image: &gpui::Image,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let upload = Upload {
+            name: remote_upload::upload_name("clipboard", image.format.extension()),
+            bytes: image.bytes.clone(),
+        };
+        self.store_on_host(client, Task::ready(vec![Ok(upload)]), window, cx);
+    }
+
+    /// Files dropped on or pasted into a terminal on an SSH host go there,
+    /// and the terminal gets their paths on the host.
+    fn send_files_to_host(
+        &self,
+        client: Entity<RemoteClient>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let uploads = cx.background_spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| remote_upload::read_upload(&path))
+                .collect()
+        });
+        self.store_on_host(client, uploads, window, cx);
+    }
+
+    fn store_on_host(
+        &self,
+        client: Entity<RemoteClient>,
+        uploads: Task<Vec<anyhow::Result<Upload>>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.read_only {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        let windows_host = client.read(cx).remote_platform().os.is_windows();
+        let workspace = self.workspace.clone();
+        let this = self.self_handle.clone();
+        cx.spawn(async move |cx| {
+            let uploads = uploads.await;
+            let mut paths = Vec::new();
+            // The other files still go when one can't.
+            let mut errors = Vec::new();
+            for upload in uploads {
+                let stored = match upload {
+                    Ok(upload) => remote_upload::store(&client, upload, cx).await,
+                    Err(error) => Err(error),
+                };
+                match stored {
+                    // Claude Code reads a Windows path with backslashes as
+                    // escapes; with slashes it is still a path there.
+                    Ok(path) if windows_host => paths.push(path.replace('\\', "/")),
+                    Ok(path) => paths.push(path),
+                    Err(error) => errors.push(error),
+                }
+            }
+            if let Some(error) = errors.first() {
+                log::error!("sending a file to the SSH host failed: {error:#}");
+                let others = match errors.len() {
+                    1 => String::new(),
+                    count => format!(" ({} more files failed too)", count - 1),
+                };
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<RemoteUploadFailed>(),
+                                format!(
+                                    "Couldn't send the file to the SSH host: {error:#}{others}"
+                                ),
+                            )
+                            .autohide(),
+                            cx,
+                        )
+                    })
+                    .ok();
+            }
+            if paths.is_empty() {
+                return anyhow::Ok(());
+            }
+            // One path on its own is what a program takes as an attachment;
+            // several are typed the way dropped paths are.
+            let text = match paths.as_slice() {
+                [path] => path.clone(),
+                paths => {
+                    let mut text: String = paths
+                        .iter()
+                        .filter_map(|path| Some(format!(" {}", shlex::try_quote(path).ok()?)))
+                        .collect();
+                    text.push(' ');
+                    text
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.terminal
+                    .update(cx, |terminal, _| terminal.paste(&text));
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     pub fn add_paths_to_terminal(&self, paths: &[PathBuf], window: &mut Window, cx: &mut App) {
         if self.read_only {
             return;
@@ -1014,10 +1229,29 @@ impl TerminalView {
             .filter_map(|path| Some(format!(" {}", shlex::try_quote(path.to_str()?).ok()?)))
             .collect::<String>();
         text.push(' ');
-        window.focus(&self.focus_handle(cx), cx);
+        window.focus(&self.focus_handle, cx);
         self.terminal.update(cx, |terminal, _| {
             terminal.paste(&text);
         });
+    }
+
+    fn drop_project_paths(
+        &self,
+        project_paths: Vec<ProjectPath>,
+        project: &Entity<Project>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if project_paths.is_empty()
+            || self.drop_into_input_area(DroppedFiles::Project(project_paths.clone()), window, cx)
+        {
+            return;
+        }
+        let paths = project_paths
+            .iter()
+            .filter_map(|project_path| project.read(cx).absolute_path(project_path, cx))
+            .collect::<Vec<_>>();
+        self.add_paths_to_terminal(&paths, window, cx);
     }
 
     fn send_text(&mut self, text: &SendText, _: &mut Window, cx: &mut Context<Self>) {
@@ -1029,19 +1263,64 @@ impl TerminalView {
         self.terminal.update(cx, |term, _| {
             term.input(text.0.to_string().into_bytes());
         });
+        self.use_terminal_input(cx);
     }
 
-    fn send_keystroke(&mut self, text: &SendKeystroke, _: &mut Window, cx: &mut Context<Self>) {
+    fn send_keystroke(&mut self, text: &SendKeystroke, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(keystroke) = Keystroke::parse(&text.0).log_err() {
             self.clear_bell(cx);
             self.blink_manager.update(cx, BlinkManager::pause_blinking);
-            self.process_keystroke(&keystroke, cx);
+            if self.area_took_key(&keystroke, window, cx) {
+                return;
+            }
+            if self.process_keystroke(&keystroke, cx) {
+                self.key_went_to_terminal(&keystroke, window, cx);
+            }
+        }
+    }
+
+    /// The area below the terminal took a key typed into the terminal,
+    /// see [`InputArea::before_key`]. In vi mode the terminal keeps the
+    /// keys for itself.
+    fn area_took_key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        !self.terminal.read(cx).vi_mode_enabled()
+            && self
+                .input_area_before_key()
+                .is_some_and(|before_key| before_key(keystroke, window, cx))
+    }
+
+    fn key_went_to_terminal(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Ctrl+V pastes, as Claude reads an image from the clipboard then:
+        // what it pastes shows.
+        if Self::is_ctrl_v(keystroke) {
+            self.show_terminal_input(cx);
+        } else {
+            self.use_terminal_input(cx);
+        }
+        // In vi mode the terminal keeps the keys for itself.
+        if !self.terminal.read(cx).vi_mode_enabled()
+            && let Some(on_key) = self.input_area_key_handler()
+        {
+            on_key(keystroke, window, cx);
         }
     }
 
     fn dispatch_context(&self, cx: &App) -> KeyContext {
         let mut dispatch_context = KeyContext::new_with_defaults();
         dispatch_context.add("Terminal");
+        if self.input_shows() {
+            dispatch_context.add("input_box");
+        }
+        // A Claude tab, whose message box the Claude sidebar gave it, also
+        // while the box is hidden.
+        if self.has_input_area() {
+            dispatch_context.add("input_area");
+        }
 
         if self.terminal.read(cx).vi_mode_enabled() {
             dispatch_context.add("vi_mode");
@@ -1348,7 +1627,26 @@ impl TerminalView {
             return;
         }
 
+        if !self.read_only
+            && Self::is_ctrl_v(&event.keystroke)
+            && let Some(client) = self.remote_client(cx)
+            && let Some(clipboard) = cx.read_from_clipboard()
+            && let Some(ClipboardEntry::Image(image)) = clipboard.entries().first()
+            && !image.bytes.is_empty()
+        {
+            self.show_terminal_input(cx);
+            self.send_image_to_host(client, image, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.area_took_key(&event.keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
         if self.process_keystroke(&event.keystroke, cx) {
+            self.key_went_to_terminal(&event.keystroke, window, cx);
             cx.stop_propagation();
         }
     }
@@ -1376,6 +1674,7 @@ impl TerminalView {
     }
 
     fn focus_out(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.using_terminal_input = false;
         self.blink_manager.update(cx, BlinkManager::disable);
         self.terminal.update(cx, |terminal, _| {
             if !self.read_only {
@@ -1407,12 +1706,14 @@ impl Render for TerminalView {
         let terminal_view_handle = cx.entity();
 
         let focused = self.focus_handle.is_focused(window);
+        let clip_offsets = self.clip_offsets(window, cx);
+        self.sized_with_extra_rows = self.bottom_clip.extra_rows;
+        self.sized_with_input = self.input_shows();
 
-        div()
+        let terminal_view = div()
             .id("terminal-view")
-            .size_full()
             .relative()
-            .track_focus(&self.focus_handle(cx))
+            .track_focus(&self.focus_handle)
             .key_context(self.dispatch_context(cx))
             .on_action(cx.listener(TerminalView::send_text))
             .on_action(cx.listener(TerminalView::send_keystroke))
@@ -1433,6 +1734,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
             .on_action(cx.listener(TerminalView::rename_terminal))
+            .on_action(cx.listener(TerminalView::toggle_input_box))
+            .on_action(cx.listener(TerminalView::toggle_input_focus))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1465,18 +1768,59 @@ impl Render for TerminalView {
                 // TODO: Oddly this wrapper div is needed for TerminalElement to not steal events from the context menu
                 div()
                     .id("terminal-view-container")
+                    .relative()
                     .size_full()
                     .bg(cx.theme().colors().editor_background)
-                    .child(TerminalElement::new(
-                        terminal_handle,
-                        terminal_view_handle,
-                        self.workspace.clone(),
-                        self.focus_handle.clone(),
-                        focused,
-                        self.should_show_cursor(focused, cx),
-                        self.block_below_cursor.clone(),
-                        self.mode.clone(),
-                    ))
+                    // The program whose connection dropped starts again in
+                    // this terminal; until then its screen is the last one.
+                    .when(self.terminal.read(cx).waits_to_respawn(), |container| {
+                        container.opacity(0.6)
+                    })
+                    .map(|container| {
+                        let element = TerminalElement::new(
+                            terminal_handle,
+                            terminal_view_handle,
+                            self.workspace.clone(),
+                            self.focus_handle.clone(),
+                            focused,
+                            self.should_show_cursor(focused, cx),
+                            self.block_below_cursor.clone(),
+                            self.mode.clone(),
+                        );
+                        match clip_offsets {
+                            None => container.child(element),
+                            // The wrapper takes the place the element would,
+                            // left of the scrollbar's track, which an
+                            // absolute child of the container would cover,
+                            // two columns wider.
+                            Some((above, below)) => container.child(
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .top(-above)
+                                            .bottom(-below)
+                                            .child(element),
+                                    )
+                                    .child(self.render_cut_row_cover(cx)),
+                            ),
+                        }
+                    })
+                    .when(self.content_cover.is_some(), |container| {
+                        container.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .bg(cx.theme().colors().terminal_background),
+                        )
+                    })
                     .when(self.content_mode(window, cx).is_scrollable(), |div| {
                         let colors = cx.theme().colors();
                         div.custom_scrollbars(
@@ -1500,7 +1844,19 @@ impl Render for TerminalView {
                         .child(menu.clone()),
                 )
                 .with_priority(1)
-            }))
+            }));
+
+        let Some(input) = self.render_input(window, cx) else {
+            return terminal_view.size_full().into_any_element();
+        };
+        // The input's own actions bubble up here, past the terminal.
+        v_flex()
+            .size_full()
+            .on_action(cx.listener(TerminalView::toggle_input_box))
+            .on_action(cx.listener(TerminalView::toggle_input_focus))
+            .child(terminal_view.w_full().flex_1().min_h_0())
+            .child(input)
+            .into_any_element()
     }
 }
 
@@ -1659,9 +2015,19 @@ impl Item for TerminalView {
         };
 
         if let Some(paths) = dropped.downcast_ref::<ExternalPaths>() {
-            let is_local = project.read(cx).is_local();
-            if is_local {
+            if self.drop_into_input_area(
+                DroppedFiles::Local(paths.paths().to_vec()),
+                window,
+                cx,
+            ) {
+                return true;
+            }
+            if project.read(cx).is_local() {
                 self.add_paths_to_terminal(paths.paths(), window, cx);
+                return true;
+            }
+            if let Some(client) = project.read(cx).remote_client() {
+                self.send_files_to_host(client, paths.paths().to_vec(), window, cx);
                 return true;
             }
 
@@ -1760,35 +2126,34 @@ impl Item for TerminalView {
                 if let Some(project_path) = item.project_path(cx)
                     && let Some(path) = project.read(cx).absolute_path(&project_path, cx)
                 {
-                    self.add_paths_to_terminal(&[path], window, cx);
+                    if !self.drop_into_input_area(
+                        DroppedFiles::Project(vec![project_path]),
+                        window,
+                        cx,
+                    ) {
+                        self.add_paths_to_terminal(&[path], window, cx);
+                    }
                     return true;
                 }
             }
 
             return false;
         } else if let Some(selection) = dropped.downcast_ref::<DraggedSelection>() {
-            let project = project.read(cx);
-            let paths = selection
+            let project_paths = selection
                 .items()
-                .map(|selected_entry| selected_entry.entry_id)
-                .filter_map(|entry_id| project.path_for_entry(entry_id, cx))
-                .filter_map(|project_path| project.absolute_path(&project_path, cx))
+                .filter_map(|selected_entry| {
+                    project.read(cx).path_for_entry(selected_entry.entry_id, cx)
+                })
                 .collect::<Vec<_>>();
-
-            if !paths.is_empty() {
-                self.add_paths_to_terminal(&paths, window, cx);
-            }
-
+            self.drop_project_paths(project_paths, &project, window, cx);
             return true;
         } else if let Some(&entry_id) = dropped.downcast_ref::<ProjectEntryId>() {
-            let project = project.read(cx);
-            if let Some(path) = project
+            let project_paths = project
+                .read(cx)
                 .path_for_entry(entry_id, cx)
-                .and_then(|project_path| project.absolute_path(&project_path, cx))
-            {
-                self.add_paths_to_terminal(&[path], window, cx);
-            }
-
+                .into_iter()
+                .collect();
+            self.drop_project_paths(project_paths, &project, window, cx);
             return true;
         }
 
@@ -1939,7 +2304,7 @@ impl SerializableItem for TerminalView {
         cx: &mut Context<Self>,
     ) -> Option<Task<anyhow::Result<()>>> {
         let terminal = self.terminal().read(cx);
-        if terminal.task().is_some() {
+        if terminal.task().is_some() || !terminal.restorable() {
             return None;
         }
 
@@ -2569,6 +2934,484 @@ mod tests {
             vec![vec![0x11]],
             "ctrl-q in a focused terminal should send 0x11 to the PTY, not trigger zed::Quit",
         );
+    }
+
+    #[gpui::test]
+    async fn input_box_sends_its_text_in_one_go(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        cx.update(load_default_keymap);
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.dispatch_action(ToggleInputBox);
+        cx.run_until_parked();
+        let input_box = terminal_view.read_with(&cx, |view, _| view.input_box().cloned().unwrap());
+        cx.update(|window, cx| {
+            assert!(input_box.focus_handle(cx).is_focused(window));
+            assert!(terminal_view.read(cx).contains_focused(window, cx));
+        });
+
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("second");
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty(),
+            "typing in the input box sends nothing to the terminal"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
+            vec![b"first\rsecond".to_vec(), b"\r".to_vec()],
+            "Enter pastes the text, then sends Enter",
+        );
+        assert_eq!(input_box.read_with(&cx, |editor, cx| editor.text(cx)), "");
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
+            vec![b"\r".to_vec()],
+            "Enter in an empty input box still reaches the program",
+        );
+
+        cx.dispatch_action(ToggleInputBox);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(terminal_view.read(cx).input_box().is_none());
+            assert!(terminal_view.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    struct TestInputArea {
+        focus_handle: FocusHandle,
+    }
+
+    impl Render for TestInputArea {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.focus_handle)
+                .h(px(40.))
+                .w_full()
+        }
+    }
+
+    #[gpui::test]
+    async fn an_input_area_takes_drops_and_the_focus(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        cx.update(load_default_keymap);
+        let (pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let dropped: Rc<std::cell::RefCell<Vec<PathBuf>>> = Rc::default();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let area_focus = cx.update(|window, cx| {
+            let area = cx.new(|cx| TestInputArea {
+                focus_handle: cx.focus_handle(),
+            });
+            let focus_handle = area.read(cx).focus_handle.clone();
+            terminal_view.update(cx, |view, cx| {
+                let dropped = dropped.clone();
+                view.set_input_area(
+                    Some(InputArea {
+                        view: area.into(),
+                        focus_handle: focus_handle.clone(),
+                        on_drop: Rc::new(move |files, _, _| {
+                            if let DroppedFiles::Local(paths) = files {
+                                dropped.borrow_mut().extend(paths);
+                            }
+                            true
+                        }),
+                        on_text: None,
+                        on_key: None,
+                        before_key: None,
+                        on_click: None,
+                    }),
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            focus_handle
+        });
+
+        // Ctrl+G goes back and forth.
+        cx.simulate_keystrokes("ctrl-g");
+        cx.update(|window, cx| {
+            assert!(area_focus.is_focused(window));
+            assert!(terminal_view.read(cx).contains_focused(window, cx));
+            assert!(!terminal_view.read(cx).terminal_is_focused(window));
+        });
+        cx.dispatch_action(ToggleInputFocus);
+        cx.update(|window, cx| assert!(terminal_view.read(cx).terminal_is_focused(window)));
+        assert!(
+            terminal.update(&mut cx, |terminal, _| terminal.take_input_log()).is_empty(),
+            "Ctrl+G doesn't reach the program while an input area shows"
+        );
+
+        // Files dropped on the tab go to the area.
+        cx.update(|window, cx| {
+            let paths = ExternalPaths(vec![PathBuf::from(util::path!("/root.txt"))].into());
+            let handled = pane.update(cx, |pane, cx| {
+                pane.item_for_index(0)
+                    .unwrap()
+                    .handle_drop(pane, &paths, window, cx)
+            });
+            assert!(handled);
+        });
+        assert_eq!(*dropped.borrow(), vec![PathBuf::from(util::path!("/root.txt"))]);
+        assert!(terminal.update(&mut cx, |terminal, _| terminal.take_input_log()).is_empty());
+
+        // Hidden, the area gives drops back to the terminal.
+        cx.dispatch_action(ToggleInputBox);
+        cx.update(|window, cx| {
+            assert!(terminal_view.read(cx).input_focus_handle(cx).is_none());
+            let paths = ExternalPaths(vec![PathBuf::from(util::path!("/root.txt"))].into());
+            pane.update(cx, |pane, cx| {
+                pane.item_for_index(0)
+                    .unwrap()
+                    .handle_drop(pane, &paths, window, cx)
+            });
+        });
+        assert_eq!(dropped.borrow().len(), 1);
+        assert!(!terminal.update(&mut cx, |terminal, _| terminal.take_input_log()).is_empty());
+    }
+
+    /// A clip set before Zed first drew the terminal gives the first frame
+    /// the rows of the next one: the clip took the row height from the
+    /// terminal's stand-in bounds, 5 px, so the first frame had fewer rows,
+    /// and a program that started between the two frames got both sizes.
+    #[gpui::test]
+    async fn a_clip_before_the_first_frame_gives_it_its_rows(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        // The tab gets its clip in the update that adds it, before a frame.
+        let (terminal, terminal_view) = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let active_pane = workspace.read(cx).active_pane().clone();
+                let terminal = cx.new(|cx| {
+                    terminal::TerminalBuilder::new_display_only(
+                        CursorShape::default(),
+                        terminal::terminal_settings::AlternateScroll::On,
+                        None,
+                        0,
+                        cx.background_executor(),
+                        PathStyle::local(),
+                    )
+                    .subscribe(cx)
+                });
+                let terminal_view = cx.new(|cx| {
+                    TerminalView::new(
+                        terminal.clone(),
+                        workspace.downgrade(),
+                        None,
+                        project.downgrade(),
+                        window,
+                        cx,
+                    )
+                });
+                terminal_view.update(cx, |view, cx| {
+                    view.set_bottom_clip(
+                        BottomClip {
+                            extra_rows: 6,
+                            hidden_rows: 0,
+                        },
+                        cx,
+                    );
+                });
+                active_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(terminal_view.clone()), true, false, None, window, cx);
+                });
+                assert!(terminal.read(cx).drawn_size().is_none());
+                (terminal, terminal_view)
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let lines = |cx: &mut VisualTestContext| {
+            terminal.read_with(cx, |terminal, _| terminal.last_content.terminal_bounds.num_lines())
+        };
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(terminal.read_with(&cx, |terminal, _| terminal.drawn_size().is_some()));
+        let first_frame = lines(&mut cx);
+        cx.update(|window, cx| {
+            terminal_view.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+        });
+        assert_eq!(lines(&mut cx), first_frame);
+        // The row height the clip took for the first frame is the one the
+        // terminal was drawn with.
+        cx.update(|_, cx| {
+            let drawn = terminal.read(cx).last_content.terminal_bounds.line_height;
+            assert_eq!(crate::terminal_element::standalone_line_height(cx), drawn);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_click_on_the_terminal_leaves_the_keys_with_an_area_that_keeps_them(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        cx.update(load_default_keymap);
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let keeps: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(true));
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let area_focus = cx.update(|window, cx| {
+            let area = cx.new(|cx| TestInputArea {
+                focus_handle: cx.focus_handle(),
+            });
+            let focus_handle = area.read(cx).focus_handle.clone();
+            terminal_view.update(cx, |view, cx| {
+                let keeps = keeps.clone();
+                view.set_input_area(
+                    Some(InputArea {
+                        view: area.into(),
+                        focus_handle: focus_handle.clone(),
+                        on_drop: Rc::new(|_, _, _| false),
+                        on_text: None,
+                        on_key: None,
+                        before_key: None,
+                        on_click: Some(Rc::new(move |_, _| keeps.get())),
+                    }),
+                    cx,
+                );
+            });
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"hello world\n", cx);
+                terminal.sync(window, cx);
+            });
+            let _ = window.draw(cx);
+            focus_handle
+        });
+        cx.run_until_parked();
+        let bounds = terminal.read_with(&cx, |terminal, _| terminal.last_content.terminal_bounds);
+        let start =
+            bounds.bounds.origin + gpui::point(bounds.cell_width * 0.1, bounds.line_height * 0.5);
+        let end =
+            bounds.bounds.origin + gpui::point(bounds.cell_width * 5.1, bounds.line_height * 0.5);
+        let drag = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(start, None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                terminal.update(cx, |terminal, cx| {
+                    terminal.copy(None);
+                    terminal.sync(window, cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        };
+
+        // The terminal has the keys, as a new tab does. A drag over its text
+        // selects it and brings the keys to the area.
+        cx.update(|window, cx| assert!(terminal_view.read(cx).terminal_is_focused(window)));
+        drag(&mut cx);
+        cx.update(|window, cx| {
+            assert!(area_focus.is_focused(window));
+            assert!(!terminal_view.read(cx).pressed_without_keys);
+        });
+        assert_eq!(copied(&mut cx), Some("hello".into()));
+
+        // With the keys in the area, the next drag selects too and leaves
+        // them there.
+        cx.simulate_mouse_down(end, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_ne!(
+            copied(&mut cx),
+            Some("hello".into()),
+            "a click drops the selection"
+        );
+        drag(&mut cx);
+        cx.update(|window, _| assert!(area_focus.is_focused(window)));
+        assert_eq!(copied(&mut cx), Some("hello".into()));
+
+        // A button that came up outside the terminal ends the press: moving
+        // the pointer over the terminal afterwards selects nothing.
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+        cx.update(|_, cx| assert!(terminal_view.read(cx).pressed_without_keys));
+        cx.simulate_mouse_move(end, None, gpui::Modifiers::default());
+        cx.update(|_, cx| assert!(!terminal_view.read(cx).pressed_without_keys));
+
+        // After Ctrl+G moved the keys to the terminal, a click leaves them
+        // there: you use the program's own input.
+        cx.dispatch_action(ToggleInputFocus);
+        cx.update(|window, cx| assert!(terminal_view.read(cx).terminal_is_focused(window)));
+        drag(&mut cx);
+        cx.update(|window, cx| assert!(terminal_view.read(cx).terminal_is_focused(window)));
+
+        // An area that doesn't keep the keys, as while the program asks
+        // something: the click gives them to the terminal.
+        cx.update(|window, cx| area_focus.focus(window, cx));
+        keeps.set(false);
+        drag(&mut cx);
+        cx.update(|window, cx| {
+            assert!(terminal_view.read(cx).terminal_is_focused(window));
+            assert!(!terminal_view.read(cx).pressed_without_keys);
+        });
+        assert_eq!(copied(&mut cx), Some("hello".into()));
+    }
+
+    #[gpui::test]
+    async fn clipped_rows_leave_the_terminal_size_alone(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, _terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, false, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|window, cx| {
+            let area = cx.new(|cx| TestInputArea {
+                focus_handle: cx.focus_handle(),
+            });
+            let focus_handle = area.read(cx).focus_handle.clone();
+            terminal_view.update(cx, |view, cx| {
+                view.set_input_area(
+                    Some(InputArea {
+                        view: area.into(),
+                        focus_handle,
+                        on_drop: Rc::new(|_, _, _| true),
+                        on_text: None,
+                        on_key: None,
+                        before_key: None,
+                        on_click: None,
+                    }),
+                    cx,
+                );
+                view.set_bottom_clip(
+                    BottomClip {
+                        extra_rows: 4,
+                        hidden_rows: 4,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        let lines = |cx: &mut VisualTestContext| {
+            terminal_view.read_with(cx, |view, cx| {
+                view.terminal().read(cx).last_content.terminal_bounds.num_lines()
+            })
+        };
+        let hidden = lines(&mut cx);
+        // Rows shown above the area take their height from the terminal's
+        // view, not from the terminal.
+        terminal_view.update(&mut cx, |view, cx| {
+            view.set_rows_above_input(vec!["  ● main".into(), "  ○ a task".into()], cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert_eq!(lines(&mut cx), hidden);
+        terminal_view.update(&mut cx, |view, cx| {
+            view.set_rows_above_input(Vec::new(), cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(lines(&mut cx), hidden);
+        cx.update(|window, cx| {
+            let offsets = terminal_view.read(cx).clip_offsets(window, cx).unwrap();
+            let line_height = terminal_view
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .last_content
+                .terminal_bounds
+                .line_height;
+            assert!(offsets.0 <= px(0.5), "nothing above is cut off: {offsets:?}");
+            assert!(
+                terminal_view.read(cx).focus_handle(cx) != terminal_view.read(cx).focus_handle,
+                "the tab's focus goes to the area"
+            );
+            assert!(offsets.1 >= line_height * 4.0, "four rows below are: {offsets:?}");
+            // A click into the terminal and a key such as Backspace there
+            // leave them hidden; text typed there, which this area doesn't
+            // take, shows them, at the same size.
+            terminal_view.read(cx).terminal_focus_handle().focus(window, cx);
+            let _ = window.draw(cx);
+            let offsets = terminal_view.read(cx).clip_offsets(window, cx).unwrap();
+            assert!(offsets.1 >= line_height * 4.0, "{offsets:?}");
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let line_height = terminal_view
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .last_content
+                .terminal_bounds
+                .line_height;
+            let offsets = terminal_view.read(cx).clip_offsets(window, cx).unwrap();
+            assert!(offsets.1 >= line_height * 4.0, "{offsets:?}");
+        });
+        terminal_view.update(&mut cx, |view, cx| view.commit_text("x", cx));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let line_height = terminal_view
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .last_content
+                .terminal_bounds
+                .line_height;
+            let offsets = terminal_view.read(cx).clip_offsets(window, cx).unwrap();
+            assert!(offsets.1 < line_height, "{offsets:?}");
+        });
+        assert_eq!(lines(&mut cx), hidden);
+        // Asking for more hidden rows than extra ones hides only those.
+        terminal_view.update(&mut cx, |view, cx| {
+            view.set_bottom_clip(
+                BottomClip {
+                    extra_rows: 2,
+                    hidden_rows: 5,
+                },
+                cx,
+            );
+            assert_eq!(view.bottom_clip().hidden_rows, 2);
+        });
+        // Raised rows move what shows up by as many rows, at the same size,
+        // while the area shows.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let unraised = lines(&mut cx);
+        let (before, line_height) = cx.update(|window, cx| {
+            let view = terminal_view.read(cx);
+            let line_height = view.terminal().read(cx).last_content.terminal_bounds.line_height;
+            (view.clip_offsets(window, cx).unwrap(), line_height)
+        });
+        terminal_view.update(&mut cx, |view, cx| view.set_raised_rows(3, cx));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let offsets = terminal_view.read(cx).clip_offsets(window, cx).unwrap();
+            assert_eq!(offsets.0, before.0 + line_height * 3.);
+            assert_eq!(offsets.1, before.1 - line_height * 3.);
+        });
+        assert_eq!(lines(&mut cx), unraised);
+        // A hidden area raises nothing.
+        terminal_view.update_in(&mut cx, |view, window, cx| {
+            view.toggle_input_box(&ToggleInputBox, window, cx)
+        });
+        let offsets = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                terminal_view.read(cx).clip_offsets(window, cx).unwrap()
+            })
+        };
+        let hidden_area = offsets(&mut cx);
+        terminal_view.update(&mut cx, |view, cx| view.set_raised_rows(0, cx));
+        assert_eq!(offsets(&mut cx), hidden_area);
     }
 
     #[gpui::test]

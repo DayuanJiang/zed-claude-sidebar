@@ -388,6 +388,19 @@ fn merge_background_regions(regions: Vec<BackgroundRegion>) -> Vec<BackgroundReg
     merged
 }
 
+/// The height of a standalone terminal's rows with the settings of now, as
+/// [`TerminalElement`] works it out when it lays the terminal out. For a
+/// clip set before Zed first drew the terminal, whose bounds are a stand-in
+/// until then ([`TerminalView::clip_offsets`]).
+pub(crate) fn standalone_line_height(cx: &App) -> Pixels {
+    let terminal_settings = TerminalSettings::get_global(cx);
+    let font_size = terminal_settings.font_size.map_or_else(
+        || ThemeSettings::get_global(cx).buffer_font_size(cx),
+        |size| theme_settings::adjusted_font_size(size, cx),
+    );
+    font_size * terminal_settings.line_height.value()
+}
+
 /// The GPUI element that paints the terminal.
 /// We need to keep a reference to the model for mouse events, do we need it for any other terminal stuff, or can we move that to connection?
 pub struct TerminalElement {
@@ -409,6 +422,27 @@ impl InteractiveElement for TerminalElement {
 }
 
 impl StatefulInteractiveElement for TerminalElement {}
+
+/// Where a composition of an input method shows, and where its candidate
+/// window opens. While a view below the terminal hides the cursor's row, as
+/// the Claude sidebar's message box hides Claude's input row, a composition
+/// typed into the terminal shows at the start of the last row in view, right
+/// above that view, where it can be seen.
+fn ime_bounds(
+    cursor_bounds: Option<Bounds<Pixels>>,
+    cursor_hidden: bool,
+    hidden_rows: usize,
+    dimensions: &TerminalBounds,
+) -> Option<Bounds<Pixels>> {
+    if !cursor_hidden {
+        return cursor_bounds;
+    }
+    let line = dimensions.num_lines().checked_sub(hidden_rows + 1)?;
+    Some(Bounds {
+        origin: point(px(0.), (line as f32 * dimensions.line_height()).floor()),
+        size: size(dimensions.cell_width().ceil(), dimensions.line_height),
+    })
+}
 
 impl TerminalElement {
     pub fn new(
@@ -957,7 +991,24 @@ impl TerminalElement {
             let terminal_view = terminal_view.clone();
 
             move |e, window, cx| {
-                window.focus(&focus, cx);
+                // An input area below the terminal can keep the keys.
+                let area = terminal_view.read(cx).input_area_click_handler();
+                let pressed_without_keys = match area {
+                    Some((area_focus, on_click)) if on_click(window, cx) => {
+                        window.focus(&area_focus, cx);
+                        // Or the element and the view around it, which
+                        // track the terminal's focus, would take it.
+                        window.prevent_default();
+                        true
+                    }
+                    _ => {
+                        window.focus(&focus, cx);
+                        false
+                    }
+                };
+                terminal_view.update(cx, |view, _| {
+                    view.pressed_without_keys = pressed_without_keys;
+                });
 
                 let view = terminal_view.read(cx);
                 let scroll_top = view.scroll_top;
@@ -981,7 +1032,16 @@ impl TerminalElement {
                     return;
                 }
 
-                if e.pressed_button.is_some() && !cx.has_active_drag() && focus.is_focused(window) {
+                // A button that came up outside the terminal ends the press.
+                let mut pressed_without_keys = terminal_view.read(cx).pressed_without_keys;
+                if pressed_without_keys && e.pressed_button.is_none() {
+                    pressed_without_keys = false;
+                    terminal_view.update(cx, |view, _| view.pressed_without_keys = false);
+                }
+                if e.pressed_button.is_some()
+                    && !cx.has_active_drag()
+                    && (focus.is_focused(window) || pressed_without_keys)
+                {
                     let hovered = hitbox.is_hovered(window);
 
                     let scroll_top = terminal_view.read(cx).scroll_top;
@@ -1014,8 +1074,14 @@ impl TerminalElement {
             self.interactivity.on_mouse_up(button, {
                 let terminal = terminal.clone();
                 let focus = focus.clone();
+                let terminal_view = self.terminal_view.clone();
                 move |event, window, cx| {
-                    if !focus.is_focused(window) {
+                    let pressed_without_keys =
+                        button == MouseButton::Left && terminal_view.read(cx).pressed_without_keys;
+                    if pressed_without_keys {
+                        terminal_view.update(cx, |view, _| view.pressed_without_keys = false);
+                    }
+                    if !focus.is_focused(window) && !pressed_without_keys {
                         return;
                     }
                     if button != MouseButton::Left
@@ -1279,10 +1345,14 @@ impl Element for TerminalElement {
                     origin.x += gutter;
 
                     if matches!(self.terminal_view.read(cx).mode, TerminalMode::Standalone) {
+                        // A terminal whose bottom rows are clipped under an input
+                        // box keeps its rows on its bottom edge, where the clip
+                        // starts, so no part of a hidden row shows.
                         let should_anchor_to_bottom = {
                             let content = self.terminal.read(cx).last_content();
                             content.mode.contains(Modes::ALT_SCREEN)
                                 || (content.scrolled_to_bottom && content.bottom_row_occupied)
+                                || self.terminal_view.read(cx).bottom_clip().extra_rows > 0
                         };
                         let scale_factor = window.scale_factor();
                         let line_height_pixels = px(line_height);
@@ -1342,9 +1412,10 @@ impl Element for TerminalElement {
                             terminal.last_content.last_hovered_word.as_ref()
                             && registered_hover.hovered_word.id == last_hovered_word.id
                         {
+                            // The hover may underline only the piece of the word that is a file.
                             (
                                 Some(registered_hover.tooltip.clone()),
-                                Some(last_hovered_word.word_match),
+                                Some(registered_hover.hovered_word.word_match),
                             )
                         } else {
                             (None, None)
@@ -1491,7 +1562,12 @@ impl Element for TerminalElement {
                         size: size(cursor_width.ceil(), dimensions.line_height),
                     });
 
-                let cursor = if let CursorShape::Hidden = cursor.shape {
+                // The rows hide on a device pixel, which can be one off from
+                // where they start, and the edge of a cursor there would show.
+                let hidden_rows = self.terminal_view.read(cx).hidden_rows_now(window, cx);
+                let cursor_hidden = hidden_rows > 0
+                    && cursor_point.line() >= dimensions.num_lines() as i32 - hidden_rows as i32;
+                let cursor = if matches!(cursor.shape, CursorShape::Hidden) || cursor_hidden {
                     None
                 } else {
                     let focused = self.focused;
@@ -1517,6 +1593,8 @@ impl Element for TerminalElement {
                         )
                     })
                 };
+                let ime_cursor_bounds =
+                    ime_bounds(ime_cursor_bounds, cursor_hidden, hidden_rows, &dimensions);
 
                 let block_below_cursor_element = if let Some(block) = &self.block_below_cursor {
                     let terminal = self.terminal.read(cx);
@@ -1815,6 +1893,13 @@ impl InputHandler for TerminalInputHandler {
         if self.terminal_view.read(cx).is_read_only() {
             return;
         }
+        // What shows below the terminal can take the text instead.
+        let on_text = self.terminal_view.read(cx).input_area_text_handler();
+        if on_text.is_some_and(|on_text| on_text(text, window, cx)) {
+            self.terminal_view
+                .update(cx, |view, view_cx| view.clear_marked_text(view_cx));
+            return;
+        }
         self.terminal_view.update(cx, |view, view_cx| {
             view.clear_marked_text(view_cx);
             view.commit_text(text, view_cx);
@@ -2010,6 +2095,25 @@ mod tests {
     use super::*;
     use gpui::{AbsoluteLength, Hsla, TestAppContext, font};
     use ui::utils::apca_contrast;
+
+    #[test]
+    fn a_composition_shows_above_rows_a_view_hides() {
+        // Ten rows of 20 px, the cursor on the ninth.
+        let dimensions = TerminalBounds::new(
+            px(20.),
+            px(10.),
+            Bounds::new(point(px(0.), px(0.)), size(px(800.), px(200.))),
+        );
+        let cursor = Some(Bounds::new(
+            point(px(30.), px(160.)),
+            size(px(10.), px(20.)),
+        ));
+        assert_eq!(ime_bounds(cursor, false, 3, &dimensions), cursor);
+        let above = ime_bounds(cursor, true, 3, &dimensions).unwrap();
+        assert_eq!(above.origin, point(px(0.), px(120.)));
+        assert_eq!(above.size.height, px(20.));
+        assert_eq!(ime_bounds(cursor, true, 10, &dimensions), None);
+    }
 
     #[gpui::test]
     async fn terminal_input_handler_respects_read_only_mode(cx: &mut TestAppContext) {

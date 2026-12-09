@@ -299,6 +299,8 @@ impl TaskTemplate {
                 show_command: self.show_command,
                 show_rerun: true,
                 save: self.save,
+                sized_before_drawn: false,
+                without_python_activation: false,
             },
         })
     }

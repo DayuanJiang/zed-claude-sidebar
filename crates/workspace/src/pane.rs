@@ -4423,11 +4423,8 @@ impl Render for Pane {
         let Some(project) = self.project.upgrade() else {
             return div().track_focus(&self.focus_handle(cx));
         };
-        // WSL remotes accept dropped host files too, since their paths can be translated with `wslpath`; see `Pane::handle_external_paths_drop`.
-        let accepts_external_paths = {
-            let project = project.read(cx);
-            project.is_local() || project.is_via_wsl(cx)
-        };
+        // Remote projects accept dropped host files too: WSL translates their paths with `wslpath`, a terminal on an SSH host uploads them, and other items show an error; see `Pane::handle_external_paths_drop`.
+        let accepts_external_paths = !project.read(cx).is_via_collab();
 
         v_flex()
             .key_context(key_context)
@@ -5086,14 +5083,15 @@ mod tests {
 
     use super::*;
     use crate::{
-        Member,
+        AppState, Member,
         item::test::{TestItem, TestProjectItem},
     };
     use gpui::{
-        AppContext, Axis, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-        TestAppContext, VisualTestContext, size,
+        AppContext, Axis, FileDropEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, TestAppContext, VisualTestContext, size,
     };
     use project::FakeFs;
+    use remote::RemoteClient;
     use settings::SettingsStore;
     use theme::LoadThemes;
     use util::TryFutureExt;
@@ -5131,7 +5129,9 @@ mod tests {
             _window: &mut Window,
             _cx: &mut Context<Self>,
         ) -> impl gpui::IntoElement {
-            gpui::Empty
+            div()
+                .size_full()
+                .debug_selector(|| "custom_drop_handling_item".into())
         }
     }
 
@@ -5149,11 +5149,12 @@ mod tests {
             _window: &mut Window,
             _cx: &mut App,
         ) -> bool {
-            let is_dragged_tab = dropped.downcast_ref::<DraggedTab>().is_some();
-            if is_dragged_tab {
+            let handled = dropped.downcast_ref::<DraggedTab>().is_some()
+                || dropped.downcast_ref::<ExternalPaths>().is_some();
+            if handled {
                 self.drop_call_count.set(self.drop_call_count.get() + 1);
             }
-            is_dragged_tab
+            handled
         }
     }
 
@@ -6057,6 +6058,68 @@ mod tests {
 
         let target_item_ids = pane_item_ids(&target_pane, cx);
         assert_eq!(target_item_ids, vec![moved_item_id, custom_item_id]);
+    }
+
+    // A terminal on an SSH host sends dropped files there, so the drop has to
+    // reach the item even though the pane can't open local files remotely.
+    #[gpui::test]
+    async fn test_external_paths_drop_reaches_item_in_remote_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+        server_cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+        let app_state = cx.update(AppState::test);
+        let (options, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let ping_handler = server_cx.new(|_| ());
+        server_session.add_request_handler::<client::proto::Ping, _, _, _>(
+            ping_handler.downgrade(),
+            |_entity, _envelope, _cx| async { Ok(client::proto::Ack {}) },
+        );
+        drop(connect_guard);
+        let remote_client = RemoteClient::connect_mock(options, cx).await;
+        let project = cx.update(|cx| {
+            Project::remote(
+                remote_client,
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                false,
+                cx,
+            )
+        });
+        // `Workspace::test_new` would register a second workspace store on
+        // the client of `AppState::test`.
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(Default::default(), project.clone(), app_state, window, cx)
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let custom_item = pane.update_in(cx, |pane, window, cx| {
+            let custom_item = Box::new(cx.new(CustomDropHandlingItem::new));
+            pane.add_item(custom_item.clone(), true, true, None, window, cx);
+            custom_item
+        });
+        cx.run_until_parked();
+
+        let position = cx
+            .debug_bounds("custom_drop_handling_item")
+            .expect("the item should be drawn")
+            .center();
+        cx.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(vec![PathBuf::from("/local/shot.png")].into()),
+        });
+        cx.run_until_parked();
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.run_until_parked();
+
+        assert_eq!(
+            custom_item.read_with(cx, |item, _| item.drop_call_count()),
+            1
+        );
     }
 
     #[gpui::test]

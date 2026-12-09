@@ -34,7 +34,7 @@ pub mod thread_metadata_store;
 pub mod thread_worktree_archive;
 
 pub mod threads_archive_view;
-mod ui;
+pub mod ui;
 mod unicode_confusables;
 
 use std::rc::Rc;
@@ -76,7 +76,10 @@ pub use crate::agent_panel::{
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
-pub use crate::message_editor::MessageEditorEvent;
+pub use crate::mention_set::MentionImage;
+pub use crate::message_editor::{
+    MessageEditor, MessageEditorEvent, SessionCapabilities, SharedSessionCapabilities,
+};
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;

@@ -4,6 +4,7 @@ use crate::{
     RemoteArch, RemoteOs, RemotePlatform,
     json_log::LogRecord,
     protocol::{MESSAGE_LEN_SIZE, message_len_from_buffer, read_message_with_len, write_message},
+    proxy::ProxyLaunchError,
 };
 use anyhow::{Context as _, Result};
 use futures::{
@@ -173,7 +174,8 @@ fn handle_rpc_messages_over_child_process_stdio(
         }
     });
 
-    let stderr_task: Task<anyhow::Result<()>> = cx.background_spawn(async move {
+    // Ends with the proxy's exit code when the proxy says why it exits.
+    let stderr_task: Task<anyhow::Result<Option<i32>>> = cx.background_spawn(async move {
         loop {
             stderr_buffer.resize(stderr_offset + 1024, 0);
 
@@ -181,7 +183,7 @@ fn handle_rpc_messages_over_child_process_stdio(
                 .read(&mut stderr_buffer[stderr_offset..])
                 .await?;
             if len == 0 {
-                return anyhow::Ok(());
+                return anyhow::Ok(None);
             }
 
             stderr_offset += len;
@@ -195,6 +197,8 @@ fn handle_rpc_messages_over_child_process_stdio(
                 start_ix = line_ix + 1;
                 if let Ok(record) = serde_json::from_slice::<LogRecord>(content) {
                     record.log(log::logger())
+                } else if says_server_not_running(content) {
+                    return Ok(Some(ProxyLaunchError::ServerNotRunning.to_exit_code()));
                 } else {
                     std::io::stderr()
                         .write_fmt(format_args!(
@@ -214,15 +218,23 @@ fn handle_rpc_messages_over_child_process_stdio(
     cx.background_spawn(async move {
         let result = futures::select! {
             result = stdin_task.fuse() => {
-                result.context("stdin")
+                result.context("stdin").map(|()| None)
             }
             result = stdout_task.fuse() => {
-                result.context("stdout")
+                result.context("stdout").map(|()| None)
             }
             result = stderr_task.fuse() => {
                 result.context("stderr")
             }
         };
+        // ssh can pass the exit code on many seconds after the proxy has
+        // exited: the crash handler an official server's proxy starts keeps
+        // the proxy's output open until it stops waiting for the proxy. The
+        // client's reconnect attempt times out before then, and would never
+        // learn that the server is gone.
+        if let Ok(Some(exit_code)) = result {
+            return Ok(exit_code);
+        }
         let exit_status = remote_proxy_process.status().await?;
         let status = exit_status.code().unwrap_or_else(|| {
             #[cfg(unix)]
@@ -236,6 +248,12 @@ fn handle_rpc_messages_over_child_process_stdio(
             Err(error) => Err(error),
         }
     })
+}
+
+/// Whether a line the proxy wrote to stderr is the one it writes right before
+/// exiting because no server runs to reconnect to.
+fn says_server_not_running(line: &[u8]) -> bool {
+    String::from_utf8_lossy(line).trim() == ProxyLaunchError::ServerNotRunning.to_string()
 }
 
 #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
@@ -463,6 +481,23 @@ async fn which(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_says_server_not_running() {
+        // As the proxy writes it on Linux and from PowerShell.
+        assert!(says_server_not_running(
+            b"Attempted reconnect, but server not running."
+        ));
+        assert!(says_server_not_running(
+            b"Attempted reconnect, but server not running.\r"
+        ));
+        assert!(!says_server_not_running(
+            br#"{"level":1,"message":"(remote proxy) attempted to reconnect, but no server running"}"#
+        ));
+        assert!(!says_server_not_running(
+            b"running proxy on the remote server"
+        ));
+    }
 
     #[test]
     fn test_parse_platform() {

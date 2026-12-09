@@ -12,7 +12,7 @@ use log::trace;
 
 use futures::{
     FutureExt,
-    channel::mpsc::{UnboundedReceiver, unbounded},
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
 };
 
 use alacritty_terminal::grid::Dimensions as _;
@@ -45,7 +45,7 @@ use std::{
     process::ExitStatus,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -63,10 +63,13 @@ use gpui::{
 use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
+    all_rows,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, PtySender, RegexSearches,
     append_text_to_term, apply_config, clear_saved_screen, content_text, display_offset,
     display_only_term_config, find_from_terminal_point, full_content_range, last_non_empty_lines,
-    make_content, new_term, open_pty, pty_options, pty_term_config, resize, screen_lines,
+    screen_bottom_rows,
+    screen_row_dim_cells,
+    make_content, modes_now, new_term, open_pty, pty_options, pty_term_config, resize, screen_lines,
     scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
     set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
@@ -685,6 +688,9 @@ pub struct PathLikeTarget {
     pub maybe_path: String,
     /// Current working directory of the terminal
     pub working_directory: Option<PathBuf>,
+    /// Pieces of `maybe_path` to try in turn, longest first, when it is not a
+    /// file, each with where it is in the terminal.
+    pub shorter_paths: Vec<(String, Range)>,
 }
 
 /// A string inside terminal, potentially useful as a URI that can be opened.
@@ -807,6 +813,41 @@ impl TerminalBounds {
     }
 }
 
+/// Keeps the frames Zed draws from sizing a terminal while it is alive, see
+/// [`Terminal::hold_size`].
+pub struct SizeHold(Arc<AtomicUsize>);
+
+impl Drop for SizeHold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Keeps what a terminal shows as it is while it is alive, and no longer
+/// than the time it was taken for, see [`Terminal::hold_screen`].
+pub struct ScreenHold {
+    holds: Arc<AtomicUsize>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScreenHold {
+    /// Ends the hold, once: when it is dropped or when its time is up,
+    /// whichever comes first. Tells whether this call ended it.
+    fn end(holds: &AtomicUsize, ended: &std::sync::atomic::AtomicBool) -> bool {
+        let ends = !ended.swap(true, Ordering::Relaxed);
+        if ends {
+            holds.fetch_sub(1, Ordering::Relaxed);
+        }
+        ends
+    }
+}
+
+impl Drop for ScreenHold {
+    fn drop(&mut self) {
+        Self::end(&self.holds, &self.ended);
+    }
+}
+
 impl Default for TerminalBounds {
     fn default() -> Self {
         TerminalBounds::new(
@@ -922,8 +963,10 @@ fn init_command_startup_marker_command(shell_kind: ShellKind, marker_id: u64) ->
         | ShellKind::Rc
         | ShellKind::Fish
         | ShellKind::Xonsh
+        // The leading space keeps it out of the history of shells set to
+        // ignore commands that start with one.
         | ShellKind::Elvish => format!(
-            "printf '%s%s%s\\n' {INIT_COMMAND_STARTUP_MARKER_PREFIX} {marker_id} {INIT_COMMAND_STARTUP_MARKER_SUFFIX}"
+            " printf '%s%s%s\\n' {INIT_COMMAND_STARTUP_MARKER_PREFIX} {marker_id} {INIT_COMMAND_STARTUP_MARKER_SUFFIX}"
         ),
     }
 }
@@ -1040,6 +1083,8 @@ impl TerminalBuilder {
             breadcrumb_text: String::new(),
             scroll_px: px(0.),
             next_link_id: 0,
+            hovered_shorter_paths: Vec::new(),
+            restorable: true,
             selection_phase: SelectionPhase::Ended,
             hyperlink_regex_searches: RegexSearches::default(),
             vi_mode_enabled: false,
@@ -1050,6 +1095,11 @@ impl TerminalBuilder {
             #[cfg(windows)]
             shell_program: None,
             activation_script: Vec::new(),
+            respawn: Respawn::default(),
+            pty_size_unknown: false,
+            size_holds: Arc::default(),
+            screen_holds: Arc::default(),
+            drawn: false,
             template: CopyTemplate {
                 shell: Shell::System,
                 env: HashMap::default(),
@@ -1198,6 +1248,11 @@ impl TerminalBuilder {
             // way we use the return value, but would become incorrect if we
             // supported remoting into windows.
             let shell_kind = shell.shell_kind(cfg!(windows));
+            // A PTY on Windows needs a size from the start.
+            let pty_size_unknown = !cfg!(windows)
+                && !task
+                    .as_ref()
+                    .is_some_and(|task| task.spawned_task.sized_before_drawn);
 
             let scrolling_history = if task.is_some() {
                 // Tasks like `cargo build --all` may produce a lot of output, ergo allow maximum scrolling.
@@ -1225,6 +1280,7 @@ impl TerminalBuilder {
             // When `no_pty` is set (headless hosts), run the task as a plain
             // subprocess and pump its piped output into the same emulator the
             // PTY path would feed.
+            let mut respawn = Respawn::default();
             let (terminal_type, subprocess) = if no_pty {
                 let (program, args) = match &shell_params {
                     Some(params) => (
@@ -1276,7 +1332,11 @@ impl TerminalBuilder {
                 );
 
                 //Setup the pty...
-                let pty = match open_pty(&pty_options, TerminalBounds::default(), window_id) {
+                let pty = match open_pty(
+                    &pty_options,
+                    (!pty_size_unknown).then(TerminalBounds::default),
+                    window_id,
+                ) {
                     Ok(pty) => pty,
                     Err(error) => {
                         bail!(TerminalError {
@@ -1291,6 +1351,11 @@ impl TerminalBuilder {
 
                 let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
 
+                respawn = Respawn {
+                    events_tx: Some(events_tx.clone()),
+                    working_directory: working_directory.clone(),
+                    ..Respawn::default()
+                };
                 //And connect them together
                 let pty_tx =
                     spawn_event_loop(term.clone(), events_tx, pty, pty_options.drain_on_exit)?;
@@ -1324,6 +1389,8 @@ impl TerminalBuilder {
                 breadcrumb_text: String::new(),
                 scroll_px: px(0.),
                 next_link_id: 0,
+                hovered_shorter_paths: Vec::new(),
+                restorable: true,
                 selection_phase: SelectionPhase::Ended,
                 hyperlink_regex_searches: RegexSearches::new(
                     &path_hyperlink_regexes,
@@ -1337,6 +1404,11 @@ impl TerminalBuilder {
                 #[cfg(windows)]
                 shell_program,
                 activation_script: activation_script.clone(),
+                respawn,
+                pty_size_unknown: pty_size_unknown && !no_pty,
+                size_holds: Arc::default(),
+                screen_holds: Arc::default(),
+                drawn: false,
                 template: CopyTemplate {
                     shell,
                     env,
@@ -1527,9 +1599,12 @@ pub struct Terminal {
     title_override: Option<String>,
     scroll_px: Pixels,
     next_link_id: usize,
+    hovered_shorter_paths: Vec<(String, Range)>,
     selection_phase: SelectionPhase,
     hyperlink_regex_searches: RegexSearches,
     task: Option<TaskState>,
+    /// Whether the terminal's tab comes back when Zed starts again.
+    restorable: bool,
     vi_mode_enabled: bool,
     is_remote_terminal: bool,
     last_mouse_move_time: Instant,
@@ -1539,6 +1614,20 @@ pub struct Terminal {
     shell_program: Option<String>,
     template: CopyTemplate,
     activation_script: Vec<String>,
+    respawn: Respawn,
+    /// The PTY has no size yet (0 by 0), the size a terminal has until
+    /// someone sets one, as Zed hasn't drawn the terminal: a program in it
+    /// can tell it doesn't know its size, and the first size Zed draws it
+    /// at goes to the PTY, also one like the stand-in its grid has.
+    pty_size_unknown: bool,
+    /// How many [`SizeHold`]s are alive; while one is, a frame doesn't size
+    /// the terminal.
+    size_holds: Arc<AtomicUsize>,
+    /// How many [`ScreenHold`]s are alive; while one is, the terminal shows
+    /// what it showed before.
+    screen_holds: Arc<AtomicUsize>,
+    /// Zed drew the terminal and gave it its size.
+    drawn: bool,
     child_exited: Option<ExitStatus>,
     keyboard_input_sent: bool,
     init_command_startup_marker: Option<String>,
@@ -1554,6 +1643,25 @@ pub struct Terminal {
     suppress_hyperlink_throttle_once: bool,
     #[cfg(any(test, feature = "test-support"))]
     pty_write_log: std::cell::RefCell<Vec<Vec<u8>>>,
+}
+
+/// What it takes to start a terminal's program again in the same terminal,
+/// with its screen, see [`Terminal::respawn`].
+#[derive(Default)]
+struct Respawn {
+    events_tx: Option<UnboundedSender<PtyEvent>>,
+    working_directory: Option<PathBuf>,
+    /// The exit code of the task's program that leaves the terminal waiting
+    /// to start it again, such as 255 from an `ssh` whose connection dropped.
+    keep_on_exit: Option<i32>,
+    /// The program ended with `keep_on_exit`: the task still counts as
+    /// running, and its summary line isn't written.
+    waiting: bool,
+    /// How many times the program ended with `keep_on_exit`.
+    drops: usize,
+    /// The program started again has written nothing yet: the screen is
+    /// still the one the program before left.
+    silent: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1673,11 +1781,14 @@ impl Terminal {
             TerminalBackendEvent::Bell => {
                 cx.emit(Event::Bell);
             }
+            // A program that ended with `keep_on_exit` starts again later.
+            TerminalBackendEvent::Exit if self.respawn.waiting => {}
             TerminalBackendEvent::Exit => self.register_task_finished(None, cx),
             TerminalBackendEvent::MouseCursorDirty => {
                 //NOOP, Handled in render
             }
             TerminalBackendEvent::Wakeup => {
+                self.respawn.silent = false;
                 self.detect_init_command_startup_marker();
                 cx.emit(Event::Wakeup);
 
@@ -1700,7 +1811,23 @@ impl Terminal {
                 self.write_to_pty(format(color).into_bytes());
             }
             TerminalBackendEvent::ChildExit(exit_status) => {
-                self.register_task_finished(Some(exit_status), cx);
+                let running = self
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.status == TaskStatus::Running);
+                if running
+                    && self.respawn.keep_on_exit.is_some()
+                    && exit_status.code() == self.respawn.keep_on_exit
+                {
+                    self.child_exited = Some(exit_status);
+                    self.respawn.waiting = true;
+                    self.respawn.drops += 1;
+                    // Whoever shows the terminal learns that it waits.
+                    cx.emit(Event::Wakeup);
+                    cx.notify();
+                } else {
+                    self.register_task_finished(Some(exit_status), cx);
+                }
             }
         }
     }
@@ -1876,6 +2003,7 @@ impl Terminal {
             text: maybe_url_or_path,
             is_url,
             range,
+            shorter_paths,
         } = hyperlink;
         let prev_hovered_word = self.last_content.last_hovered_word.take();
         let match_line = range.start().line;
@@ -1890,6 +2018,7 @@ impl Terminal {
                 MaybeNavigationTarget::PathLike(PathLikeTarget {
                     maybe_path: decoded_path,
                     working_directory,
+                    shorter_paths: Vec::new(),
                 })
             } else {
                 MaybeNavigationTarget::Url(maybe_url_or_path.clone())
@@ -1898,6 +2027,7 @@ impl Terminal {
             MaybeNavigationTarget::PathLike(PathLikeTarget {
                 maybe_path: maybe_url_or_path.clone(),
                 working_directory,
+                shorter_paths,
             })
         };
 
@@ -1932,13 +2062,21 @@ impl Terminal {
         navigation_target: MaybeNavigationTarget,
         cx: &mut Context<Self>,
     ) {
+        let shorter_paths = match &navigation_target {
+            MaybeNavigationTarget::PathLike(target) => target.shorter_paths.clone(),
+            MaybeNavigationTarget::Url(_) => Vec::new(),
+        };
+        // The pieces of a word hold the hovered cell, so moving onto another
+        // part of it changes which piece can be underlined.
         if let Some(prev_word) = prev_word
             && prev_word.word == word
             && prev_word.word_match == word_match
+            && self.hovered_shorter_paths == shorter_paths
         {
             self.last_content.last_hovered_word = Some(prev_word);
             return;
         }
+        self.hovered_shorter_paths = shorter_paths;
 
         self.last_content.last_hovered_word = Some(HoveredWord {
             word,
@@ -1978,6 +2116,7 @@ impl Terminal {
             .get_or_insert_with(Processor::<StdSyncHandler>::new)
             .advance(&mut *term, bytes);
         drop(term);
+        self.respawn.silent = false;
         self.detect_init_command_startup_marker();
         cx.emit(Event::Wakeup);
     }
@@ -2092,16 +2231,83 @@ impl Terminal {
         self.last_content.scrolled_to_bottom
     }
 
+    /// Display-only terminals find no paths, as they are built without settings.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_path_hyperlink_regexes(&mut self, regexes: &[String], timeout: Duration) {
+        self.hyperlink_regex_searches = RegexSearches::new(regexes, timeout);
+    }
+
+    /// The size Zed last drew the terminal at, once it drew it.
+    pub fn drawn_size(&self) -> Option<TerminalBounds> {
+        self.drawn.then_some(self.last_content.terminal_bounds)
+    }
+
+    /// Until the hold is dropped, the frames Zed draws don't size the
+    /// terminal: whoever opened its tab is still setting it up, as with a
+    /// box that hides rows, and a frame in between would give the program
+    /// a size the tab has for that frame only. A session got 46 rows that
+    /// way and 48 a moment later, or, in a tab that went behind another
+    /// then, when you switched to it (1 of 60 restarts with six windows at
+    /// once, 2026-11-13). Draw the terminal again once the hold is gone.
+    pub fn hold_size(&mut self) -> SizeHold {
+        self.size_holds.fetch_add(1, Ordering::Relaxed);
+        SizeHold(self.size_holds.clone())
+    }
+
+    /// Until the hold is dropped, the terminal shows what it showed when
+    /// the hold was taken, whatever its program prints meanwhile: for a tab
+    /// that is about to close because its program is being ended, whose
+    /// last words would show for a moment. `claude attach` prints how to
+    /// resume the session when the session is stopped, 0.1 s before the
+    /// sidebar closed its tab in each of 10 stops on a test instance
+    /// (2026-11-19). Draw the terminal again once the hold is gone.
+    ///
+    /// The hold ends by itself after `limit`, and the terminal draws again
+    /// then: the program may take long to end or not end at all, and the
+    /// terminal would show a picture from before while it still runs and
+    /// takes input. Without a limit, a stop that hung left the tab of a
+    /// session that still ran with the picture of the click for good.
+    pub fn hold_screen(&mut self, limit: Duration, cx: &mut Context<Self>) -> ScreenHold {
+        self.screen_holds.fetch_add(1, Ordering::Relaxed);
+        let hold = ScreenHold {
+            holds: self.screen_holds.clone(),
+            ended: Arc::default(),
+        };
+        cx.spawn({
+            let holds = hold.holds.clone();
+            let ended = hold.ended.clone();
+            async move |this, cx| {
+                cx.background_executor().timer(limit).await;
+                if ScreenHold::end(&holds, &ended) {
+                    // A terminal that is gone has nothing to draw.
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                }
+            }
+        })
+        .detach();
+        hold
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn screen_held(&self) -> bool {
+        self.screen_holds.load(Ordering::Relaxed) > 0
+    }
+
     ///Resize the terminal and the PTY.
     pub fn set_size(&mut self, new_bounds: TerminalBounds) {
+        if self.size_holds.load(Ordering::Relaxed) > 0 {
+            return;
+        }
         let new_bounds = normalize_terminal_bounds(new_bounds);
+        self.drawn = true;
 
         let old_bounds = self.last_content.terminal_bounds;
         self.last_content.terminal_bounds = new_bounds;
 
         // Avoid spamming PTY resizes on pixel-level size changes (e.g. while dragging edges),
         // since those can generate excessive SIGWINCH/reflows and cause visible flicker.
-        let requires_resize = old_bounds.num_lines() != new_bounds.num_lines()
+        let requires_resize = self.pty_size_unknown
+            || old_bounds.num_lines() != new_bounds.num_lines()
             || old_bounds.num_columns() != new_bounds.num_columns()
             || old_bounds.cell_width != new_bounds.cell_width
             || old_bounds.line_height != new_bounds.line_height;
@@ -2109,6 +2315,7 @@ impl Terminal {
         if !requires_resize {
             return;
         }
+        self.pty_size_unknown = false;
 
         match self.events.back_mut() {
             Some(InternalEvent::Resize(pending_bounds)) => *pending_bounds = new_bounds,
@@ -2272,7 +2479,8 @@ impl Terminal {
         std::mem::take(self.pty_write_log.get_mut())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Whether someone typed into the terminal, as opposed to commands Zed
+    /// wrote there.
     pub fn keyboard_input_sent(&self) -> bool {
         self.keyboard_input_sent
     }
@@ -2410,7 +2618,13 @@ impl Terminal {
 
     ///Paste text into the terminal
     pub fn paste(&mut self, text: &str) {
-        let paste_text = if self.last_content.mode.contains(Modes::BRACKETED_PASTE) {
+        // The mode the program has set by now: `last_content` has the one of
+        // the last frame drawn, and none in a tab not drawn yet, where a
+        // message of several lines sent with `zed claude send` would go as
+        // one Enter a line (found on 2026-11-18).
+        let bracketed_paste =
+            modes_now(&self.term.lock_unfair()).contains(Modes::BRACKETED_PASTE);
+        let paste_text = if bracketed_paste {
             format!("{}{}{}", "\x1b[200~", text.replace('\x1b', ""), "\x1b[201~")
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
@@ -2427,6 +2641,9 @@ impl Terminal {
             self.process_terminal_event(&e, &mut terminal, window, cx)
         }
 
+        if self.screen_holds.load(Ordering::Relaxed) > 0 {
+            return;
+        }
         self.last_content = make_content(&terminal, &self.last_content);
         if self.last_content.grid_lines_change == GridLinesChange::Changed {
             debug_assert!(self.last_content.last_hovered_word.is_none());
@@ -2454,6 +2671,25 @@ impl Terminal {
     pub fn last_n_non_empty_lines(&self, n: usize) -> Vec<String> {
         let terminal = self.term.lock_unfair();
         last_non_empty_lines(&terminal, n)
+    }
+
+    /// The text of the screen's last `count` rows, see
+    /// [`crate::alacritty::screen_bottom_rows`].
+    pub fn screen_bottom_rows(&self, count: usize) -> Vec<String> {
+        let terminal = self.term.lock_unfair();
+        screen_bottom_rows(&terminal, count)
+    }
+
+    /// How many cells of a row near the screen's bottom hold a character,
+    /// and how many of those are dim, see
+    /// [`crate::alacritty::screen_row_dim_cells`].
+    pub fn screen_row_dim_cells(&self, above_bottom: usize) -> (usize, usize) {
+        screen_row_dim_cells(&self.term.lock_unfair(), above_bottom)
+    }
+
+    /// The text of every row, the scrollback's included, top to bottom.
+    pub fn all_rows(&self) -> Vec<String> {
+        all_rows(&self.term.lock_unfair())
     }
 
     pub fn focus_in(&self) {
@@ -2519,6 +2755,12 @@ impl Terminal {
                         self.write_to_pty(bytes);
                     }
                 }
+            }
+
+            // The view only opens a cmd-clicked path once its hover target has
+            // resolved, so links must keep being tracked while the app owns the mouse.
+            if TerminalSettings::get_global(cx).open_links_in_mouse_mode {
+                self.schedule_find_hyperlink(e.modifiers, e.position, cx);
             }
         } else {
             self.schedule_find_hyperlink(e.modifiers, e.position, cx);
@@ -2920,6 +3162,19 @@ impl Terminal {
         }
     }
 
+    /// The program of the foreground process as its command line names it,
+    /// also a path, which [`Self::foreground_process_command_name`] skips.
+    pub fn foreground_process_program(&self) -> Option<String> {
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => info
+                .current
+                .read()
+                .as_ref()
+                .and_then(|process| process.argv.first().cloned()),
+            TerminalType::DisplayOnly => None,
+        }
+    }
+
     /// Returns the working directory of the process that's connected to the PTY.
     /// That means it returns the working directory of the local shell or program
     /// that's running inside the terminal.
@@ -3111,6 +3366,24 @@ impl Terminal {
         }
     }
 
+    /// The shell's process, which differs from the terminal's own child on
+    /// macOS, where that is `login`.
+    pub fn shell_pid(&self) -> Option<sysinfo::Pid> {
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => Some(info.shell_pid()),
+            TerminalType::DisplayOnly => None,
+        }
+    }
+
+    /// A program the shell started has the terminal, which is known only
+    /// once the shell's process is.
+    pub fn shell_runs_program(&self) -> bool {
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => info.shell_runs_program(),
+            TerminalType::DisplayOnly => false,
+        }
+    }
+
     pub fn pid_getter(&self) -> Option<&ProcessIdGetter> {
         match &self.terminal_type {
             TerminalType::Pty { info, .. } => Some(info.pid_getter()),
@@ -3120,6 +3393,172 @@ impl Terminal {
 
     pub fn task(&self) -> Option<&TaskState> {
         self.task.as_ref()
+    }
+
+    /// When the task's program ends with `code`, the terminal keeps its
+    /// screen and waits to start the program again (`respawn`) or to finish
+    /// (`finish_waiting`), as for an `ssh` whose connection dropped (255).
+    pub fn keep_on_exit(&mut self, code: Option<i32>) {
+        self.respawn.keep_on_exit = code;
+    }
+
+    /// The task's program ended with the code given to `keep_on_exit`, and
+    /// the terminal waits for it to start again.
+    pub fn waits_to_respawn(&self) -> bool {
+        self.respawn.waiting
+    }
+
+    /// The program started again by `respawn` has written nothing yet, so
+    /// the screen is still the one from before, as while an `ssh` connects:
+    /// 25 s after a MacBook woke on 2026-11-22.
+    pub fn silent_since_respawn(&self) -> bool {
+        self.respawn.silent
+    }
+
+    /// How many times the task's program ended with the code given to
+    /// `keep_on_exit`, so a drop shorter than a look at `waits_to_respawn`
+    /// still counts.
+    pub fn respawn_drops(&self) -> usize {
+        self.respawn.drops
+    }
+
+    /// Stands for a program that ended with the `keep_on_exit` code
+    /// (`true`), or that started again (`false`), in tests whose terminal
+    /// runs nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_waits_to_respawn(&mut self, waits: bool, cx: &mut Context<Self>) {
+        if waits && !self.respawn.waiting {
+            self.respawn.drops += 1;
+        }
+        if !waits && self.respawn.waiting {
+            self.respawn.silent = true;
+        }
+        self.respawn.waiting = waits;
+        cx.notify();
+    }
+
+    /// Finishes the task of a terminal that waits to start its program
+    /// again, as if the program had just ended: its summary line shows.
+    pub fn finish_waiting(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.respawn.waiting) {
+            let exit_status = self.child_exited;
+            self.register_task_finished(exit_status, cx);
+        }
+    }
+
+    /// Starts `shell` as the terminal's program in place of the one that
+    /// ended, keeping the screen, its size and the task, for a terminal that
+    /// waits after `keep_on_exit`.
+    pub fn respawn(
+        &mut self,
+        shell: Shell,
+        env: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.respawn.waiting, "the terminal's program still runs");
+        let events_tx = self
+            .respawn
+            .events_tx
+            .clone()
+            .context("the terminal has no program of its own")?;
+        // The program that asked for these is gone, and its successor starts
+        // on a terminal in line mode, which echoes what it gets, until it
+        // has set the terminal up: an `ssh` only once it is connected, 25 s
+        // after a MacBook woke on 2026-11-22, when each move of the pointer
+        // over the tab wrote "^[[<35;54;28M" after Claude's prompt. The new
+        // program asks again for what it wants, as zed-term does when it
+        // attaches. No wake-up goes with it: the first one after the start
+        // is the new program's own output, which Claude's message box waits
+        // for before it counts the input row on the screen as Claude's.
+        self.output_processor
+            .get_or_insert_with(Processor::<StdSyncHandler>::new)
+            .advance(&mut *self.term.lock(), INPUT_REPORTS_OFF);
+        self.last_content.mode.remove(Modes(
+            Modes::MOUSE_MODE.0
+                | Modes::SGR_MOUSE.0
+                | Modes::UTF8_MOUSE.0
+                | Modes::FOCUS_IN_OUT.0
+                | Modes::BRACKETED_PASTE.0
+                | Modes::ALTERNATE_SCROLL.0
+                | Modes::APP_CURSOR.0
+                | Modes::APP_KEYPAD.0,
+        ));
+        let program = match shell {
+            Shell::WithArguments { program, args, .. } => (program, args),
+            Shell::Program(program) => (program, Vec::new()),
+            Shell::System => (util::shell::get_system_shell(), Vec::new()),
+        };
+        #[cfg(not(windows))]
+        let child_signal_mask = current_child_signal_mask()
+            .context("reading the signal mask for the terminal's program")?;
+        let options = pty_options(
+            Some(program),
+            self.respawn.working_directory.clone(),
+            env,
+            #[cfg(not(windows))]
+            Some(child_signal_mask),
+            #[cfg(windows)]
+            false,
+        );
+        let pty = open_pty(
+            &options,
+            (!self.pty_size_unknown).then_some(self.last_content.terminal_bounds),
+            self.template.window_id,
+        )?;
+        let info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
+        let pty_tx = spawn_event_loop(self.term.clone(), events_tx, pty, options.drain_on_exit)?;
+        self.terminal_type = TerminalType::Pty {
+            resources: PtyResources::Active(pty_tx),
+            info: Arc::new(info),
+        };
+        self.child_exited = None;
+        self.respawn.waiting = false;
+        self.respawn.silent = true;
+        cx.notify();
+        Ok(())
+    }
+
+    /// The exit code of the terminal's program once it ended, as 255 from
+    /// an `ssh` whose connection dropped.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.child_exited.and_then(|status| status.code())
+    }
+
+    /// Renames the tab of a terminal that runs a task, as it is titled after
+    /// the task.
+    pub fn set_task_label(&mut self, label: String, cx: &mut Context<Self>) {
+        if let Some(task) = &mut self.task
+            && task.spawned_task.label != label
+        {
+            // The tab's tooltip shows the full label.
+            task.spawned_task.full_label = label.clone();
+            task.spawned_task.label = label;
+            cx.emit(Event::TitleChanged);
+        }
+    }
+
+    /// Names the tab of a terminal whose program is not its shell's own, such
+    /// as a Claude session the sidebar opened. `None` goes back to the title
+    /// that follows the program.
+    pub fn set_title_override(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        if self.title_override != title {
+            self.title_override = title;
+            cx.emit(Event::TitleChanged);
+        }
+    }
+
+    pub fn title_override(&self) -> Option<&str> {
+        self.title_override.as_deref()
+    }
+
+    pub fn restorable(&self) -> bool {
+        self.restorable
+    }
+
+    /// Keeps the terminal's tab from coming back when Zed starts again, for
+    /// a terminal whose program can't simply start again in a new shell.
+    pub fn set_restorable(&mut self, restorable: bool) {
+        self.restorable = restorable;
     }
 
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
@@ -3234,6 +3673,14 @@ impl Terminal {
 }
 
 const TASK_DELIMITER: &str = "⏵ ";
+
+/// Turns off what a program can ask the terminal to send by itself or in
+/// place of plain keys: mouse reports and their encodings, focus reports,
+/// brackets around pasted text, the wheel as arrow keys, and the
+/// application's cursor keys and keypad. See [`Terminal::respawn`].
+const INPUT_REPORTS_OFF: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\
+\x1b[?1004l\x1b[?2004l\x1b[?1007l\x1b[?1l\x1b>";
+
 fn task_summary(task: &TaskState, exit_status: Option<ExitStatus>) -> (bool, String, String) {
     let escaped_full_label = task
         .spawned_task
@@ -4056,6 +4503,29 @@ mod tests {
         });
     }
 
+    /// A paste goes by the mode the program has set by now, also in a
+    /// terminal not drawn since, whose `last_content` still has the mode
+    /// from before: text of several lines would go as one Enter a line.
+    #[gpui::test]
+    async fn test_paste_uses_the_mode_set_since_the_last_frame(cx: &mut TestAppContext) {
+        let terminal = init_terminal_test(cx, b"hello\r\n");
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b[?2004h", cx);
+            assert!(!terminal.last_content.mode.contains(Modes::BRACKETED_PASTE));
+            terminal.paste("first line\nsecond line");
+            assert_eq!(
+                terminal.take_input_log(),
+                vec![b"\x1b[200~first line\nsecond line\x1b[201~".to_vec()]
+            );
+            terminal.write_output(b"\x1b[?2004l", cx);
+            terminal.paste("first line\nsecond line");
+            assert_eq!(
+                terminal.take_input_log(),
+                vec![b"first line\rsecond line".to_vec()]
+            );
+        });
+    }
+
     #[gpui::test]
     async fn test_local_selection_scrolls_without_terminal_reports(cx: &mut TestAppContext) {
         let mut output = Vec::new();
@@ -4246,6 +4716,153 @@ mod tests {
         );
     }
 
+    /// While a tab is still set up, the frames Zed draws leave the
+    /// terminal as it is: no size for its PTY, and not drawn. The first
+    /// frame after that sizes it.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_a_held_size_reaches_the_pty_once_released(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo \"before $(stty size)\"; \
+                 while [ \"$(stty size)\" = '0 0' ]; do sleep 0.05; done; \
+                 echo \"after $(stty size)\"; sleep 5"
+                    .to_string(),
+            ],
+        )
+        .await;
+        assert_content_eventually(&terminal, "before 0 0", cx).await;
+        let hold = terminal.update(cx, |terminal, _| terminal.hold_size());
+        let other = TerminalBounds::new(
+            px(10.),
+            px(5.),
+            bounds(point(px(0.), px(0.)), size(px(400.), px(200.))),
+        );
+        let stand_in = TerminalBounds::default();
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_size(other);
+                terminal.sync(window, cx);
+            })
+        });
+        assert_eq!(terminal.read_with(window, |terminal, _| terminal.drawn_size()), None);
+        drop(hold);
+        window.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_size(stand_in);
+                terminal.sync(window, cx);
+            })
+        });
+        // The size of the frame while it was held never got to the program.
+        let expected = format!("after {} {}", stand_in.num_lines(), stand_in.num_columns());
+        assert_content_eventually(&terminal, &expected, window).await;
+        assert_eq!(
+            terminal.read_with(window, |terminal, _| terminal.drawn_size()),
+            Some(stand_in)
+        );
+    }
+
+    /// What a terminal shows stays while its screen is held, and follows
+    /// its program again after.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_a_held_screen_shows_what_it_showed(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo first; read line; echo last; read line; echo late; sleep 5".to_string(),
+            ],
+        )
+        .await;
+        assert_content_eventually(&terminal, "first", cx).await;
+        let window = cx.add_empty_window();
+        let shown = |window: &mut VisualTestContext| {
+            window.update(|window, cx| {
+                terminal.update(cx, |terminal, cx| {
+                    terminal.sync(window, cx);
+                    terminal
+                        .last_content()
+                        .cells
+                        .iter()
+                        .map(|cell| cell.cell.cell.c)
+                        .collect::<String>()
+                })
+            })
+        };
+        assert!(shown(window).contains("first"));
+
+        let limit = Duration::from_secs(2);
+        let hold = terminal.update(window, |terminal, cx| terminal.hold_screen(limit, cx));
+        terminal.update(window, |terminal, _| terminal.input(b"\n".to_vec()));
+        assert_content_eventually(&terminal, "last", window).await;
+        assert!(!shown(window).contains("last"));
+        drop(hold);
+        assert!(shown(window).contains("last"));
+
+        // A hold that is kept past its time ends by itself: the program
+        // still runs, and the terminal shows what it prints.
+        let hold = terminal.update(window, |terminal, cx| terminal.hold_screen(limit, cx));
+        terminal.update(window, |terminal, _| terminal.input(b"\n".to_vec()));
+        assert_content_eventually(&terminal, "late", window).await;
+        assert!(!shown(window).contains("late"));
+        window.executor().advance_clock(limit);
+        window.run_until_parked();
+        assert!(shown(window).contains("late"));
+        // Dropped after its time, it ends no other hold.
+        let later_hold = terminal.update(window, |terminal, cx| terminal.hold_screen(limit, cx));
+        drop(hold);
+        assert!(terminal.read_with(window, |terminal, _| terminal.screen_held()));
+        drop(later_hold);
+        assert!(!terminal.read_with(window, |terminal, _| terminal.screen_held()));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_pty_has_no_size_until_drawn(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo \"before $(stty size)\"; \
+                 while [ \"$(stty size)\" = '0 0' ]; do sleep 0.05; done; \
+                 echo \"after $(stty size)\"; sleep 5"
+                    .to_string(),
+            ],
+        )
+        .await;
+        assert_content_eventually(&terminal, "before 0 0", cx).await;
+        assert_eq!(terminal.read_with(cx, |terminal, _| terminal.drawn_size()), None);
+
+        // Drawn at the stand-in size its grid has, the PTY gets that size too.
+        let stand_in = TerminalBounds::default();
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_size(stand_in);
+                terminal.sync(window, cx);
+            })
+        });
+        let expected = format!("after {} {}", stand_in.num_lines(), stand_in.num_columns());
+        assert_content_eventually(&terminal, &expected, window).await;
+        assert_eq!(
+            terminal.read_with(window, |terminal, _| terminal.drawn_size()),
+            Some(stand_in)
+        );
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     async fn test_foreground_process_command_tracks_path_command(cx: &mut TestAppContext) {
@@ -4393,6 +5010,225 @@ mod tests {
             all_events.contains(&Event::CloseTerminal),
             "Shell exiting after `false && exit` should close terminal, but got events: {all_events:?}",
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_a_task_that_ends_with_the_kept_code_starts_again_in_place(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.executor().allow_parking();
+
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "printf first; exit 255".to_string()],
+        )
+        .await;
+        terminal.update(cx, |terminal, _| terminal.keep_on_exit(Some(255)));
+        let waits = |terminal: &Entity<Terminal>, cx: &mut TestAppContext| {
+            terminal.read_with(cx, |terminal, _| terminal.waits_to_respawn())
+        };
+        for _ in 0..100 {
+            if waits(&terminal, cx) {
+                break;
+            }
+            cx.executor().timer(Duration::from_millis(50)).await;
+        }
+        assert!(waits(&terminal, cx), "the program's end with 255 should leave the terminal waiting");
+        terminal.read_with(cx, |terminal, _| {
+            let task = terminal.task().expect("the terminal runs a task");
+            assert_eq!(task.status, TaskStatus::Running, "the task still counts as running");
+            assert!(
+                !terminal.get_content().contains("finished"),
+                "no summary line is written"
+            );
+        });
+
+        terminal
+            .update(cx, |terminal, cx| {
+                terminal.respawn(
+                    task::Shell::WithArguments {
+                        program: "/bin/sh".to_string(),
+                        args: vec!["-c".to_string(), "printf ' second'; exit 3".to_string()],
+                        title_override: None,
+                    },
+                    HashMap::default(),
+                    cx,
+                )
+            })
+            .expect("the program starts again");
+        assert!(!waits(&terminal, cx));
+        for _ in 0..100 {
+            let done = terminal.read_with(cx, |terminal, _| {
+                terminal
+                    .task()
+                    .is_some_and(|task| task.status != TaskStatus::Running)
+            });
+            if done {
+                break;
+            }
+            cx.executor().timer(Duration::from_millis(50)).await;
+        }
+        terminal.read_with(cx, |terminal, _| {
+            let content = terminal.get_content();
+            assert!(
+                content.contains("first second"),
+                "the screen from before stays and the new output follows it: {content:?}"
+            );
+            assert_eq!(terminal.exit_code(), Some(3), "an end with another code finishes the task");
+            assert!(!terminal.waits_to_respawn());
+        });
+
+        // A terminal that waits can also be finished as a dead tab is.
+        let other = build_test_terminal_with_arguments(
+            cx,
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exit 255".to_string()],
+        )
+        .await;
+        other.update(cx, |terminal, _| terminal.keep_on_exit(Some(255)));
+        for _ in 0..100 {
+            if waits(&other, cx) {
+                break;
+            }
+            cx.executor().timer(Duration::from_millis(50)).await;
+        }
+        other.update(cx, |terminal, cx| terminal.finish_waiting(cx));
+        other.read_with(cx, |terminal, _| {
+            assert!(!terminal.waits_to_respawn());
+            assert!(terminal
+                .task()
+                .is_some_and(|task| task.status != TaskStatus::Running));
+        });
+    }
+
+    /// A program that asked for mouse and focus reports ended with the code
+    /// the terminal waits on, and the one started in its place asked for
+    /// nothing: the terminal sends it no reports. On 2026-11-22 an `ssh`
+    /// that took 25 s to connect after a MacBook woke got every move of the
+    /// pointer over its tab, and the line mode of its terminal echoed them
+    /// after Claude's prompt ("^[[<35;54;28M").
+    #[gpui::test]
+    async fn test_a_program_started_again_gets_no_reports_the_one_before_asked_for(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "printf '\\033[?1003h\\033[?1006h\\033[?1004h\\033[?2004h\\033[?1h\\033=first'; exit 255"
+                    .to_string(),
+            ],
+        )
+        .await;
+        terminal.update(cx, |terminal, _| terminal.keep_on_exit(Some(255)));
+        for _ in 0..100 {
+            if terminal.read_with(cx, |terminal, _| terminal.waits_to_respawn()) {
+                break;
+            }
+            cx.executor().timer(Duration::from_millis(50)).await;
+        }
+        let asked_for = Modes(
+            Modes::MOUSE_MOTION.0
+                | Modes::SGR_MOUSE.0
+                | Modes::FOCUS_IN_OUT.0
+                | Modes::BRACKETED_PASTE.0
+                | Modes::APP_CURSOR.0
+                | Modes::APP_KEYPAD.0,
+        );
+        terminal.update(cx, |terminal, _| {
+            assert!(terminal.waits_to_respawn());
+            let term = terminal.term.clone();
+            let term = term.lock();
+            terminal.last_content = make_content(&term, &terminal.last_content);
+            assert!(
+                terminal.last_content.mode.contains(asked_for),
+                "the first program's modes are on: {:?}",
+                terminal.last_content.mode
+            );
+        });
+
+        let wake_ups = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let wake_ups = wake_ups.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if matches!(event, Event::Wakeup) {
+                    wake_ups.set(wake_ups.get() + 1);
+                }
+            })
+        });
+        terminal
+            .update(cx, |terminal, cx| {
+                terminal.respawn(
+                    task::Shell::WithArguments {
+                        program: "/bin/sh".to_string(),
+                        args: vec![
+                            "-c".to_string(),
+                            "sleep 1; printf ' second'; exit 3".to_string(),
+                        ],
+                        title_override: None,
+                    },
+                    HashMap::default(),
+                    cx,
+                )
+            })
+            .expect("the program starts again");
+        cx.run_until_parked();
+        assert_eq!(
+            wake_ups.get(),
+            0,
+            "the start alone wakes nobody: the message box takes the first \
+             wake-up after it for the new program's output"
+        );
+        terminal.read_with(cx, |terminal, _| {
+            assert!(
+                terminal.silent_since_respawn(),
+                "the new program has written nothing yet"
+            );
+        });
+        terminal.update(cx, |terminal, _| {
+            assert!(
+                !terminal.last_content.mode.intersects(asked_for),
+                "nothing is reported before the next look at the screen: {:?}",
+                terminal.last_content.mode
+            );
+            assert!(!terminal.mouse_mode(false, MouseInputMode::ReportToTerminal));
+            let term = terminal.term.clone();
+            let term = term.lock();
+            terminal.last_content = make_content(&term, &terminal.last_content);
+            assert!(
+                !terminal.last_content.mode.intersects(asked_for),
+                "the screen's own modes are off too: {:?}",
+                terminal.last_content.mode
+            );
+        });
+        for _ in 0..100 {
+            let done = terminal.read_with(cx, |terminal, _| {
+                terminal
+                    .task()
+                    .is_some_and(|task| task.status != TaskStatus::Running)
+            });
+            if done {
+                break;
+            }
+            cx.executor().timer(Duration::from_millis(50)).await;
+        }
+        terminal.read_with(cx, |terminal, _| {
+            let content = terminal.get_content();
+            assert!(
+                content.contains("first second"),
+                "the screen from before stays: {content:?}"
+            );
+            assert!(
+                !terminal.silent_since_respawn(),
+                "the new program's output ends the silence"
+            );
+        });
     }
 
     #[gpui::test(iterations = 10)]
@@ -5298,6 +6134,30 @@ mod tests {
                     pty_writes.len(),
                     2,
                     "expected press and release reports, got {pty_writes:?}"
+                );
+            });
+        }
+
+        #[gpui::test]
+        async fn test_ctrl_hover_in_mouse_mode_finds_hyperlink(cx: &mut TestAppContext) {
+            let terminal = init_terminal_test(cx, b"Open src/main.rs for more\r\n");
+
+            terminal.update(cx, |terminal, cx| {
+                terminal.last_content.mode = Modes::MOUSE_MODE;
+
+                terminal.mouse_move(
+                    &MouseMoveEvent {
+                        position: point(px(80.0), px(10.0)),
+                        pressed_button: None,
+                        modifiers: Modifiers::secondary_key(),
+                    },
+                    MouseInputMode::ReportToTerminal,
+                    cx,
+                );
+
+                assert!(
+                    any_event_matches!(terminal, InternalEvent::FindHyperlink(_, false)),
+                    "ctrl+hover in mouse mode must look up the hovered link so ctrl+click can open paths"
                 );
             });
         }

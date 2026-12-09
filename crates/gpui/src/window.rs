@@ -1219,6 +1219,8 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    last_input_at: Option<Instant>,
+    last_input_time: Option<chrono::DateTime<chrono::Utc>>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2072,6 +2074,8 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            last_input_at: None,
+            last_input_time: None,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3240,6 +3244,32 @@ impl Window {
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// When this window last got a key press, a mouse press, a scroll or
+    /// text from an input method, by the executor's clock. The system's idle
+    /// time tells less: it also counts what goes to other windows, and a
+    /// keyboard shared with another machine counts on both.
+    pub fn last_input_at(&self) -> Option<Instant> {
+        self.last_input_at
+    }
+
+    /// [`Self::last_input_at`] as the time of day, for what is kept or
+    /// compared with another machine's: on macOS the executor's clock
+    /// stands still while the machine sleeps, so by it a key pressed before
+    /// a night's sleep was pressed a moment ago (found 2026-11-19).
+    pub fn last_input_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.last_input_time
+    }
+
+    /// The keys an input method takes never reach [`Self::dispatch_event`]:
+    /// on macOS a key goes to the input method first, and what it composes
+    /// or commits comes through the window's [`PlatformInputHandler`], which
+    /// records it here. Without that, a window you typed Chinese into for
+    /// minutes counted as not used.
+    pub(crate) fn record_input(&mut self, cx: &App) {
+        self.last_input_at = Some(cx.background_executor().now());
+        self.last_input_time = Some(cx.background_executor().utc_now());
     }
 
     pub(crate) fn last_input_was_touch(&self) -> bool {
@@ -5420,6 +5450,12 @@ impl Window {
         };
         if self.last_input_modality != old_modality {
             self.refresh();
+        }
+        if matches!(
+            event,
+            PlatformInput::KeyDown(_) | PlatformInput::MouseDown(_) | PlatformInput::ScrollWheel(_)
+        ) {
+            self.record_input(cx);
         }
 
         // Handlers may set this to false by calling `stop_propagation`.

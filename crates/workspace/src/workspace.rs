@@ -88,7 +88,7 @@ pub use pane_group::{
     SplitDirection,
 };
 pub use persistence::{
-    RecentWorkspace, WorkspaceDb, delete_unloaded_items,
+    RecentWorkspace, WorkspaceDb, add_shown_workspaces, delete_unloaded_items,
     model::{
         DockData, DockStructure, ItemId, MultiWorkspaceState, SerializedMultiWorkspace,
         SerializedProjectGroup, SerializedWorkspaceLocation, SessionWorkspace,
@@ -1615,6 +1615,9 @@ pub struct Workspace {
     active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
     leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
     database_id: Option<WorkspaceId>,
+    /// An open of this project's folder replaces it in its window and takes
+    /// its saved workspace, also when its connection comes back meanwhile.
+    hands_over_saved_workspace: bool,
     app_state: Arc<AppState>,
     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
     _subscriptions: Vec<Subscription>,
@@ -1893,7 +1896,9 @@ impl Workspace {
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
-            window.focus(&focus_handle, cx);
+            // Every project of the window hears of it, and the last one's
+            // pane would take the keys: only the project in front does.
+            this.focus_if_shown(&focus_handle, window, cx);
         })
         .detach();
 
@@ -2070,6 +2075,9 @@ impl Workspace {
             cx.on_release({
                 let weak_handle = weak_handle.clone();
                 move |this, cx| {
+                    if let Some(live) = cx.try_global::<LiveWorkspaces>() {
+                        live.0.lock().remove(&weak_handle.entity_id());
+                    }
                     this.app_state.workspace_store.update(cx, move |store, _| {
                         store.workspaces.retain(|(_, weak)| weak != &weak_handle);
                     })
@@ -2121,6 +2129,7 @@ impl Workspace {
             dirty_items: Default::default(),
             active_call,
             database_id: workspace_id,
+            hands_over_saved_workspace: false,
             app_state,
             _observe_current_user,
             _apply_leader_updates,
@@ -2168,6 +2177,35 @@ impl Workspace {
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
+        Self::new_local_with_saved_workspace(
+            abs_paths,
+            None,
+            app_state,
+            requesting_window,
+            env,
+            init,
+            open_mode,
+            cx,
+        )
+    }
+
+    /// Like [`Self::new_local`], with the saved workspace a window of the last
+    /// session showed, which it gets back: two windows can show the same
+    /// folder, and each has its own.
+    pub fn new_local_with_saved_workspace(
+        abs_paths: Vec<PathBuf>,
+        saved_workspace: Option<WorkspaceId>,
+        app_state: Arc<AppState>,
+        requesting_window: Option<WindowHandle<MultiWorkspace>>,
+        env: Option<HashMap<String, String>>,
+        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        open_mode: OpenMode,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<OpenResult>> {
+        let window_to_replace = match open_mode {
+            OpenMode::NewWindow => None,
+            _ => requesting_window,
+        };
         let project_handle = Project::local(
             app_state.client.clone(),
             app_state.node_runtime.clone(),
@@ -2191,7 +2229,102 @@ impl Workspace {
                 }
             }
 
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            let mut serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            // A second window of the folder gets a saved workspace of its own,
+            // one no other window shows or opens with, as an SSH project does
+            // (see `own_remote_workspace`): one for both brought them back as
+            // one. While the last session's windows come back, one by one and
+            // an SSH one after its connection, the windows not back yet keep
+            // theirs too. Nothing waits from here until it is claimed.
+            let shown_in_target = |cx: &mut AsyncApp| -> HashSet<WorkspaceId> {
+                cx.update(|cx| {
+                    window_to_replace
+                        .map(|window| shown_in_window(window, cx))
+                        .unwrap_or_default()
+                })
+            };
+            let (shown_elsewhere, opening, restoring_session) = cx.update(|cx| {
+                // The window's own projects keep theirs too.
+                let mut shown = workspaces_kept_elsewhere(window_to_replace, cx);
+                shown.extend(
+                    window_to_replace
+                        .map(|window| shown_in_window(window, cx))
+                        .unwrap_or_default(),
+                );
+                (
+                    shown,
+                    OpeningWorkspaces::global(cx),
+                    (!session_restored())
+                        .then(|| app_state.session.read(cx).last_session_id().map(str::to_owned))
+                        .flatten(),
+                )
+            });
+            let not_waiting =
+                db.local_workspace_ids_for_roots(&paths_to_open, restoring_session.is_some());
+            let taken = |workspace_id: &WorkspaceId| {
+                shown_elsewhere.contains(workspace_id) || opening.contains(workspace_id)
+            };
+            let waiting = |workspace_id: &WorkspaceId| {
+                restoring_session.is_some() && !not_waiting.contains(workspace_id)
+            };
+            if saved_workspace.is_some()
+                || serialized_workspace
+                    .as_ref()
+                    .is_some_and(|workspace| taken(&workspace.id) || waiting(&workspace.id))
+            {
+                // The one asked for only with these folders, as its group's
+                // project could have had others since.
+                let requested = PathList::new(&paths_to_open);
+                let local = |workspace_id: WorkspaceId| {
+                    db.workspace_for_id(workspace_id).filter(|workspace| {
+                        matches!(workspace.location, SerializedWorkspaceLocation::Local)
+                    })
+                };
+                serialized_workspace = saved_workspace
+                    .filter(|workspace_id| !taken(workspace_id))
+                    .and_then(local)
+                    .filter(|workspace| workspace.paths == requested)
+                    .or_else(|| {
+                        not_waiting
+                            .iter()
+                            .copied()
+                            .filter(|workspace_id| !taken(workspace_id))
+                            .find_map(local)
+                    })
+                    .or_else(|| {
+                        serialized_workspace.filter(|workspace| {
+                            !taken(&workspace.id) && !waiting(&workspace.id)
+                        })
+                    });
+            }
+            // Read again once claimed, as another window's save may have
+            // deleted it since it was read; then the folder's next one is
+            // tried, as for an SSH project.
+            let tried = serialized_workspace.as_ref().map(|workspace| workspace.id);
+            let (serialized_workspace, claim) = serialized_workspace
+                .and_then(|workspace| claim_saved_workspace(&opening, &db, workspace.id, |_| true))
+                .or_else(|| {
+                    not_waiting
+                        .iter()
+                        .copied()
+                        .filter(|workspace_id| Some(*workspace_id) != tried && !taken(workspace_id))
+                        .find_map(|workspace_id| {
+                            claim_saved_workspace(&opening, &db, workspace_id, |workspace| {
+                                matches!(workspace.location, SerializedWorkspaceLocation::Local)
+                            })
+                        })
+                })
+                .unzip();
+            // Another open of the folder, which held it until its project
+            // was in the window, may show it there by now.
+            let (serialized_workspace, claim) = if serialized_workspace
+                .as_ref()
+                .is_some_and(|workspace| shown_in_target(cx).contains(&workspace.id))
+            {
+                (None, None)
+            } else {
+                (serialized_workspace, claim)
+            };
 
             if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
                 paths_to_open = paths.ordered_paths().cloned().collect();
@@ -2258,11 +2391,6 @@ impl Workspace {
                 });
             }
 
-            let window_to_replace = match open_mode {
-                OpenMode::NewWindow => None,
-                _ => requesting_window,
-            };
-
             let (window, workspace): (WindowHandle<MultiWorkspace>, Entity<Workspace>) =
                 if let Some(window) = window_to_replace {
                     let centered_layout = serialized_workspace
@@ -2271,6 +2399,12 @@ impl Workspace {
                         .unwrap_or(false);
 
                     let workspace = window.update(cx, |multi_workspace, window, cx| {
+                        // A new project gives the keys to its center pane,
+                        // and so does what sets it up as it is made (Zed's
+                        // `initialize_workspace`). One that opens behind the
+                        // project in front isn't drawn, and the keys stay
+                        // where you type.
+                        let keys = window.focused(cx);
                         let workspace = cx.new(|cx| {
                             let mut workspace = Workspace::new(
                                 Some(workspace_id),
@@ -2295,6 +2429,9 @@ impl Workspace {
                             }
                             OpenMode::Add => {
                                 multi_workspace.add(workspace.clone(), &*window, cx);
+                                if let Some(keys) = keys {
+                                    window.defer(cx, move |window, cx| window.focus(&keys, cx));
+                                }
                             }
                             OpenMode::NewWindow => {
                                 unreachable!()
@@ -2434,6 +2571,11 @@ impl Workspace {
                     });
                 })
                 .log_err();
+
+            if claim.is_some() {
+                save_while_claimed(&workspace, window, cx).await;
+            }
+            drop(claim);
 
             Ok(OpenResult {
                 window,
@@ -3742,10 +3884,29 @@ impl Workspace {
                 })?
                 .await;
 
+            // A project opening in its place goes on with its saved
+            // workspace, which stays in the window's session: without one,
+            // another window's save would delete it meanwhile.
+            let saved_workspace_kept = close_intent == CloseIntent::ReplaceWindow
+                && cx
+                    .update(|window, cx| {
+                        let workspace = this.upgrade()?;
+                        let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+                        Some(
+                            multi_workspace
+                                .read(cx)
+                                .keeps_saved_workspace(&workspace, cx),
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+
             // If we're not quitting, but closing, we remove the workspace from
             // the current session.
             if close_intent != CloseIntent::Quit
                 && !save_last_workspace
+                && !saved_workspace_kept
                 && save_result.as_ref().is_ok_and(|&res| res)
             {
                 this.update_in(cx, |this, window, cx| this.remove_from_session(window, cx))?
@@ -4910,7 +5071,8 @@ impl Workspace {
             .detach();
         self.panes.push(pane.clone());
 
-        window.focus(&pane.focus_handle(cx), cx);
+        let new_pane = pane.focus_handle(cx);
+        self.focus_if_shown(&new_pane, window, cx);
 
         cx.emit(Event::PaneAdded(pane.clone()));
         pane
@@ -6669,6 +6831,19 @@ impl Workspace {
         }
     }
 
+    /// Gives the keys to `handle`, unless this project is behind the one
+    /// in front of its window, as one the Claude sidebar loads for its tabs
+    /// from last time: nothing of it is drawn, so what you type would go
+    /// nowhere. Until 2026-11-19 a project behind took the keys as its
+    /// saved panes came back (a new pane, the pane left when another goes,
+    /// the restored pane) and when the window's focus was lost: 62
+    /// characters typed while four projects loaded were all lost.
+    pub(crate) fn focus_if_shown(&self, handle: &FocusHandle, window: &mut Window, cx: &mut App) {
+        if self.owns_window_chrome() {
+            window.focus(handle, cx);
+        }
+    }
+
     fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
         if !self.owns_window_chrome() {
             return;
@@ -7520,6 +7695,20 @@ impl Workspace {
         self.database_id = Some(id);
     }
 
+    /// Notes that an open of the folder replaces this project, see
+    /// [`shown_in_window`]; `false` once that open is over and this project
+    /// stays.
+    pub fn hand_over_saved_workspace(&mut self, hands_over: bool) {
+        self.hands_over_saved_workspace = hands_over;
+    }
+
+    /// A project kept next to the one that took its saved workspace, as for
+    /// unsaved changes that wouldn't come back, saves no more: the two would
+    /// write over each other's layout and editors.
+    pub fn forget_database_id(&mut self) {
+        self.database_id = None;
+    }
+
     pub fn session_id(&self) -> Option<String> {
         self.session_id.clone()
     }
@@ -7649,7 +7838,8 @@ impl Workspace {
             let fallback_pane = self.panes.last().unwrap().clone();
             self.set_active_pane(&fallback_pane, window, cx);
             if !self.has_active_modal(window, cx) {
-                fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+                let fallback_pane = fallback_pane.read(cx).focus_handle(cx);
+                self.focus_if_shown(&fallback_pane, window, cx);
             }
         }
         if self.last_active_center_pane == Some(pane.downgrade()) {
@@ -7660,18 +7850,41 @@ impl Workspace {
 
     fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self._schedule_serialize_workspace.is_none() {
+            // The window's id is saved with the workspace; another window's
+            // id makes Zed drop one of the two windows when it restores the
+            // session after a crash.
+            if !self.is_in_window(window) {
+                log::warn!(
+                    "serializing a workspace with a window it isn't in: {}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
             self._schedule_serialize_workspace =
                 Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(SERIALIZATION_THROTTLE_TIME)
                         .await;
                     this.update_in(cx, |this, window, cx| {
-                        this._serialize_workspace_task =
-                            Some(this.serialize_workspace_internal(window, cx));
                         this._schedule_serialize_workspace.take();
+                        if this.is_in_window(window) {
+                            this._serialize_workspace_task =
+                                Some(this.serialize_workspace_internal(window, cx));
+                        }
                     })
                     .log_err();
                 }));
+        }
+    }
+
+    /// Only compares ids, as the window's multi workspace can be in an
+    /// update.
+    fn is_in_window(&self, window: &Window) -> bool {
+        match (
+            window.root::<MultiWorkspace>().flatten(),
+            &self.multi_workspace,
+        ) {
+            (Some(root), Some(own)) => root.entity_id() == own.entity_id(),
+            _ => true,
         }
     }
 
@@ -7763,13 +7976,24 @@ impl Workspace {
 
                 let db = WorkspaceDb::global(cx);
                 let kvp = db::kvp::KeyValueStore::global(cx);
+                // Another window may be opening with a saved workspace of
+                // these paths, which has no session yet, or keep one for a
+                // project group it hasn't opened for some sessions.
+                let opening = OpeningWorkspaces::global(cx);
+                let kept = workspaces_kept_elsewhere(None, cx);
+                // This window can't be read while it is updated, as for this
+                // save; its other projects' saved workspaces stay too, also
+                // those of projects that open while this saves.
+                let live = LiveWorkspaces::global(cx);
+                live.0.lock().insert(self.weak_self.entity_id(), database_id);
                 cx.background_spawn(async move {
                     if let Some(docks) = default_docks {
                         persistence::write_default_dock_state(&kvp, docks)
                             .await
                             .log_err();
                     }
-                    db.save_workspace(serialized_workspace).await;
+                    db.save_workspace_keeping(serialized_workspace, opening, kept, live)
+                        .await;
                 })
             }
             WorkspaceLocation::None => {
@@ -7923,7 +8147,8 @@ impl Workspace {
 
                     if let Some(active_pane) = active_pane {
                         workspace.set_active_pane(&active_pane, window, cx);
-                        cx.focus_self(window);
+                        let restored_pane = workspace.focus_handle(cx);
+                        workspace.focus_if_shown(&restored_pane, window, cx);
                     } else {
                         workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
                     }
@@ -10221,8 +10446,9 @@ pub async fn restore_multiworkspace(
         .await
     } else {
         cx.update(|cx| {
-            Workspace::new_local(
+            Workspace::new_local_with_saved_workspace(
                 active_workspace.paths.paths().to_vec(),
+                Some(active_workspace.workspace_id),
                 app_state.clone(),
                 None,
                 None,
@@ -10308,7 +10534,9 @@ pub async fn apply_restored_multiworkspace_state(
         // Resolve linked worktree paths to their main repo paths so
         // stale keys from previous sessions get normalized and deduped.
         let mut resolved_groups: Vec<SerializedProjectGroupState> = Vec::new();
+        let mut group_workspaces = Vec::new();
         for serialized in project_groups.iter().cloned() {
+            let group_workspace = serialized.workspace_id;
             let SerializedProjectGroupState { key, expanded } = serialized.into_restored_state();
             if key.path_list().paths().is_empty() {
                 continue;
@@ -10327,6 +10555,9 @@ pub async fn apply_restored_multiworkspace_state(
                 }
             }
             let resolved = ProjectGroupKey::new(key.host(), PathList::new(&resolved_paths));
+            if let Some(workspace_id) = group_workspace {
+                group_workspaces.push((resolved.clone(), workspace_id));
+            }
             if !resolved_groups.iter().any(|g| g.key == resolved) {
                 resolved_groups.push(SerializedProjectGroupState {
                     key: resolved,
@@ -10338,6 +10569,7 @@ pub async fn apply_restored_multiworkspace_state(
         window_handle
             .update(cx, |multi_workspace, _window, cx| {
                 multi_workspace.restore_project_groups(resolved_groups, cx);
+                multi_workspace.remember_group_workspaces(group_workspaces);
             })
             .ok();
     }
@@ -10830,10 +11062,18 @@ pub async fn find_existing_workspace(
     let mut existing: Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> = None;
     let mut open_visible = OpenVisible::All;
     let mut best_match = None;
+    let mut best_window = None;
 
     if open_options.workspace_matching != WorkspaceMatching::None {
         cx.update(|cx| {
-            for window in workspace_windows_for_location(location, cx) {
+            let mut windows = workspace_windows_for_location(location, cx);
+            // The window asking comes first, so that one reconnecting its own
+            // project doesn't bring forward another window with the same
+            // folder instead.
+            if let Some(requesting_window) = open_options.requesting_window {
+                windows.sort_by_key(|window| *window != requesting_window);
+            }
+            for window in windows {
                 if let Ok(multi_workspace) = window.read(cx) {
                     for workspace in multi_workspace.workspaces() {
                         let project = workspace.read(cx).project.read(cx);
@@ -10849,9 +11089,15 @@ pub async fn find_existing_workspace(
                                 project.visibility_for_paths(abs_paths, false, cx)
                             }
                         };
-                        if m > best_match {
+                        // Of two projects of one window that match as well,
+                        // the newer: an older one is kept next to the one
+                        // that took its place only for its unsaved changes.
+                        let newer_of_window =
+                            m.is_some() && m == best_match && best_window == Some(window);
+                        if m > best_match || newer_of_window {
                             existing = Some((window, workspace.clone()));
                             best_match = m;
+                            best_window = Some(window);
                         } else if best_match.is_none()
                             && open_options.workspace_matching
                                 == WorkspaceMatching::MatchSubdirectory
@@ -10940,6 +11186,10 @@ pub struct OpenOptions {
     pub open_mode: OpenMode,
     pub env: Option<HashMap<String, String>>,
     pub open_in_dev_container: bool,
+    /// The saved workspace a window of the last session showed, which it
+    /// gets back; two windows can show the same folder. Otherwise the one
+    /// saved for the paths.
+    pub workspace_id: Option<WorkspaceId>,
 }
 
 impl Default for OpenOptions {
@@ -10954,6 +11204,7 @@ impl Default for OpenOptions {
             open_mode: OpenMode::default(),
             env: None,
             open_in_dev_container: false,
+            workspace_id: None,
         }
     }
 }
@@ -11373,6 +11624,57 @@ pub fn create_and_open_local_file(
     })
 }
 
+static SESSION_RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The restores of the last session's windows running now: a second one can
+/// start while the first still waits for a connection, as after a click on
+/// the Dock icon on macOS.
+static SESSION_RESTORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes that Zed brought back the windows of the last session, or that
+/// they don't come back.
+pub fn mark_session_restored() {
+    SESSION_RESTORED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Notes that the last session's windows are coming back now; the end of
+/// that is [`mark_session_restore_ended`].
+pub fn mark_session_restoring() {
+    SESSION_RESTORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Also when they come back again, as after a click on the Dock icon with
+    // no window open: the windows not back yet keep their saved workspaces.
+    SESSION_RESTORED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ends what [`mark_session_restoring`] began, also when it failed: once no
+/// other restore runs, the windows that will come back are back.
+pub fn mark_session_restore_ended() {
+    let previous = SESSION_RESTORES
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |restores| Some(restores.saturating_sub(1)),
+        )
+        .unwrap_or(0);
+    if previous <= 1 {
+        mark_session_restored();
+    }
+}
+
+/// For a request that opens something else instead of the last session's
+/// windows: they don't come back then, unless they are coming back already,
+/// as when a `zed <folder>` that starts Zed on macOS arrives once the first
+/// of them is back.
+pub fn mark_session_restored_unless_restoring() {
+    if SESSION_RESTORES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        mark_session_restored();
+    }
+}
+
+/// Whether Zed brought back the windows of the last session.
+pub fn session_restored() -> bool {
+    SESSION_RESTORED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn open_remote_project_with_new_connection(
     window: WindowHandle<MultiWorkspace>,
     remote_connection: Arc<dyn RemoteConnection>,
@@ -11380,22 +11682,23 @@ pub fn open_remote_project_with_new_connection(
     delegate: Arc<dyn RemoteClientDelegate>,
     app_state: Arc<AppState>,
     paths: Vec<PathBuf>,
+    saved_workspace: Option<WorkspaceId>,
     cx: &mut App,
 ) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
-            deserialize_remote_project(remote_connection.connection_options(), paths.clone(), cx)
-                .await?;
+        let (workspace_id, serialized_workspace, claim) = own_remote_workspace(
+            remote_connection.connection_options(),
+            &paths,
+            saved_workspace,
+            window,
+            cx,
+        )
+        .await?;
+        let identifier = ConnectionIdentifier::Workspace(workspace_id.0);
 
         let session = match cx
             .update(|cx| {
-                remote::RemoteClient::new(
-                    ConnectionIdentifier::Workspace(workspace_id.0),
-                    remote_connection,
-                    cancel_rx,
-                    delegate,
-                    cx,
-                )
+                remote::RemoteClient::new(identifier, remote_connection, cancel_rx, delegate, cx)
             })
             .await?
         {
@@ -11425,9 +11728,12 @@ pub fn open_remote_project_with_new_connection(
             window,
             None,
             None,
+            OpenMode::Activate,
             cx,
         )
         .await?;
+        save_while_claimed(&workspace, window, cx).await;
+        drop(claim);
         Ok((Some(workspace), items))
     })
 }
@@ -11442,11 +11748,50 @@ pub fn open_remote_project_with_existing_connection(
     source_workspace: Option<WeakEntity<Workspace>>,
     cx: &mut AsyncApp,
 ) -> Task<Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
-    cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
-            deserialize_remote_project(connection_options.clone(), paths.clone(), cx).await?;
+    open_remote_project_with_existing_connection_in(
+        connection_options,
+        project,
+        paths,
+        app_state,
+        window,
+        provisional_project_group_key,
+        source_workspace,
+        OpenMode::Activate,
+        cx,
+    )
+}
 
-        open_remote_project_inner(
+/// Like [`open_remote_project_with_existing_connection`]; with
+/// [`OpenMode::Add`] the project joins the window behind the one in front,
+/// and neither it nor the window comes forward.
+pub fn open_remote_project_with_existing_connection_in(
+    connection_options: RemoteConnectionOptions,
+    project: Entity<Project>,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    window: WindowHandle<MultiWorkspace>,
+    provisional_project_group_key: Option<ProjectGroupKey>,
+    source_workspace: Option<WeakEntity<Workspace>>,
+    open_mode: OpenMode,
+    cx: &mut AsyncApp,
+) -> Task<Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
+    cx.spawn(async move |cx| {
+        let saved_workspace = window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.take_saved_workspace_for(Some(&connection_options), &paths, cx)
+            })
+            .ok()
+            .flatten();
+        let (workspace_id, serialized_workspace, claim) = own_remote_workspace(
+            connection_options.clone(),
+            &paths,
+            saved_workspace,
+            window,
+            cx,
+        )
+        .await?;
+
+        let (workspace, items) = open_remote_project_inner(
             project,
             paths,
             workspace_id,
@@ -11455,9 +11800,13 @@ pub fn open_remote_project_with_existing_connection(
             window,
             provisional_project_group_key,
             source_workspace,
+            open_mode,
             cx,
         )
-        .await
+        .await?;
+        save_while_claimed(&workspace, window, cx).await;
+        drop(claim);
+        Ok((workspace, items))
     })
 }
 
@@ -11470,6 +11819,7 @@ async fn open_remote_project_inner(
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
+    open_mode: OpenMode,
     cx: &mut AsyncApp,
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
     let mut project_paths_to_open = vec![];
@@ -11496,6 +11846,11 @@ async fn open_remote_project_inner(
     }
 
     let workspace = window.update(cx, |multi_workspace, window, cx| {
+        // A new project gives the keys to its center pane, and so does what
+        // sets it up as it is made (Zed's `initialize_workspace`). One that
+        // opens behind the project in front isn't drawn, and the keys stay
+        // where you type.
+        let keys = window.focused(cx);
         let new_workspace = cx.new(|cx| {
             let mut workspace = Workspace::new(
                 Some(workspace_id),
@@ -11513,7 +11868,12 @@ async fn open_remote_project_inner(
             workspace
         });
 
-        if let Some(project_group_key) = provisional_project_group_key.clone() {
+        if open_mode == OpenMode::Add {
+            multi_workspace.add(new_workspace.clone(), window, cx);
+            if let Some(keys) = keys {
+                window.defer(cx, move |window, cx| window.focus(&keys, cx));
+            }
+        } else if let Some(project_group_key) = provisional_project_group_key.clone() {
             multi_workspace.activate_provisional_workspace(
                 new_workspace.clone(),
                 project_group_key,
@@ -11551,7 +11911,9 @@ async fn open_remote_project_inner(
 
     let items = window
         .update(cx, |_, window, cx| {
-            window.activate_window();
+            if open_mode != OpenMode::Add {
+                window.activate_window();
+            }
             workspace.update(cx, |_workspace, cx| {
                 open_items(serialized_workspace, project_paths_to_open, window, cx)
             })
@@ -11576,29 +11938,299 @@ async fn open_remote_project_inner(
     ))
 }
 
-fn deserialize_remote_project(
+/// The saved workspace each project in Zed's windows saved with last. A save
+/// deletes old rows of its folder and runs while its window is updated,
+/// where that window's other projects can't be read: two opens of a folder
+/// at once leave two projects of it in one window.
+#[derive(Default, Clone)]
+pub(crate) struct LiveWorkspaces(Arc<parking_lot::Mutex<HashMap<EntityId, WorkspaceId>>>);
+
+impl Global for LiveWorkspaces {}
+
+impl LiveWorkspaces {
+    fn global(cx: &mut App) -> Self {
+        cx.default_global::<Self>().clone()
+    }
+}
+
+/// The saved workspaces projects are opening with. Two SSH projects with one
+/// would connect with the same name for their server on the host, and the
+/// second would end the first's server; two windows of a local folder with
+/// one would save over each other.
+#[derive(Default, Clone)]
+pub(crate) struct OpeningWorkspaces(
+    Arc<parking_lot::Mutex<Vec<WorkspaceId>>>,
+    /// The places new windows hold while they connect, lent to the window's
+    /// own project ([`SavedWorkspacePlace::lend_to`]).
+    Arc<parking_lot::Mutex<Vec<(WorkspaceId, WindowId)>>>,
+);
+
+impl Global for OpeningWorkspaces {}
+
+impl OpeningWorkspaces {
+    fn global(cx: &mut App) -> Self {
+        cx.default_global::<Self>().clone()
+    }
+
+    pub(crate) fn contains(&self, workspace_id: &WorkspaceId) -> bool {
+        self.0.lock().contains(workspace_id)
+    }
+
+    /// The claims, which stay as they are while this is held: see
+    /// [`claim_saved_workspace`].
+    pub(crate) fn held(&self) -> parking_lot::MutexGuard<'_, Vec<WorkspaceId>> {
+        self.0.lock()
+    }
+
+    /// Keeps `workspace_id` to the project opening with it, unless another
+    /// one is opening with it.
+    fn claim(&self, workspace_id: WorkspaceId) -> Option<OpeningWorkspace> {
+        let mut opening = self.0.lock();
+        if opening.contains(&workspace_id) {
+            return None;
+        }
+        opening.push(workspace_id);
+        Some(OpeningWorkspace(self.clone(), workspace_id))
+    }
+
+    /// Keeps a new workspace id to the project opening with it.
+    fn hold(&self, workspace_id: WorkspaceId) -> OpeningWorkspace {
+        self.0.lock().push(workspace_id);
+        OpeningWorkspace(self.clone(), workspace_id)
+    }
+
+    /// Keeps `workspace_id`, which a new window holds for its project
+    /// ([`SavedWorkspacePlace::lend_to`]), to the project opening with it,
+    /// unless another project of the window took it over and still opens:
+    /// two projects with one saved workspace would save over each other.
+    fn take_over(&self, workspace_id: WorkspaceId) -> Option<OpeningWorkspace> {
+        let mut opening = self.0.lock();
+        if opening.iter().filter(|held| **held == workspace_id).count() > 1 {
+            return None;
+        }
+        opening.push(workspace_id);
+        Some(OpeningWorkspace(self.clone(), workspace_id))
+    }
+}
+
+/// The saved workspaces of windows other than `except`: those their projects
+/// show, and those waiting for a project there, as one of a project group it
+/// brings back when you switch to it.
+fn workspaces_kept_elsewhere(
+    except: Option<WindowHandle<MultiWorkspace>>,
+    cx: &App,
+) -> HashSet<WorkspaceId> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .filter(|window| Some(*window) != except)
+        .filter_map(|window| {
+            window.read(cx).ok().map(|multi_workspace| {
+                multi_workspace
+                    .workspaces()
+                    .filter_map(|workspace| workspace.read(cx).database_id())
+                    .chain(multi_workspace.waiting_group_workspaces(cx))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .collect()
+}
+
+/// Keeps a saved workspace to the project opening with it, until the project
+/// is in its window or failed to open.
+struct OpeningWorkspace(OpeningWorkspaces, WorkspaceId);
+
+/// A saved workspace chosen for a project, kept to it (`opening`) and read
+/// again, unless it went. Another window's save deletes old rows of its
+/// folders that no open keeps, and holds the claims until it committed
+/// (`save_workspace_keeping`), so a row read after its claim is one no save
+/// deletes any more; read before, a save could delete it, editors and all,
+/// between the read and the claim.
+fn claim_saved_workspace(
+    opening: &OpeningWorkspaces,
+    db: &WorkspaceDb,
+    workspace_id: WorkspaceId,
+    fits: impl FnOnce(&SerializedWorkspace) -> bool,
+) -> Option<(SerializedWorkspace, OpeningWorkspace)> {
+    let claim = opening.claim(workspace_id)?;
+    let workspace = db.workspace_for_id(workspace_id).filter(fits)?;
+    Some((workspace, claim))
+}
+
+/// Saves a project that opened, before its claim on its saved workspace
+/// goes: a workspace a closed window left has no session until the project's
+/// first save, which waits for the throttle, and until then another window's
+/// save of its folders deletes it, editors and all.
+async fn save_while_claimed(
+    workspace: &Entity<Workspace>,
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) {
+    if let Ok(save) = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.serialize_workspace_internal(window, cx)
+        })
+    }) {
+        save.await;
+    }
+}
+
+impl Drop for OpeningWorkspace {
+    fn drop(&mut self) {
+        // A new window's place and its project's claim can keep the same
+        // workspace; each goes on its own.
+        let mut opening = (self.0).0.lock();
+        if let Some(ix) = opening.iter().position(|workspace_id| *workspace_id == self.1) {
+            opening.remove(ix);
+        }
+    }
+}
+
+/// While the last session's windows come back, one by one and each after
+/// its connection, the windows not back yet keep their saved workspaces, of
+/// the last session and, for project groups they didn't open since, of
+/// sessions before: the last session's id until then.
+fn restoring_session(cx: &App) -> Option<String> {
+    AppState::try_global(cx)
+        .filter(|_| !session_restored())
+        .and_then(|app_state| {
+            app_state
+                .session
+                .read(cx)
+                .last_session_id()
+                .map(str::to_owned)
+        })
+}
+
+/// The saved workspaces the projects of `window` show: another open of their
+/// folder there, as a click and "Open in Claude Sidebar" at once, takes
+/// another. Not those of SSH projects without a connection now, also while
+/// they connect again, which `recent_projects::open_remote_project` replaces
+/// by the new project, which gets theirs; nor of one that open chose to
+/// replace, whose connection may come back while the new one connects
+/// (`hand_over_saved_workspace`): the new project would take another and the
+/// layout would go with the old one.
+fn shown_in_window(window: WindowHandle<MultiWorkspace>, cx: &App) -> HashSet<WorkspaceId> {
+    window
+        .read(cx)
+        .map(|multi_workspace| {
+            multi_workspace
+                .workspaces()
+                .filter(|workspace| {
+                    let workspace = workspace.read(cx);
+                    !workspace.hands_over_saved_workspace
+                        && workspace
+                            .project()
+                            .read(cx)
+                            .remote_client()
+                            .is_none_or(|client| client.read(cx).remote_connection().is_some())
+                })
+                .filter_map(|workspace| workspace.read(cx).database_id())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The saved workspace a project on a host opens with: the one its window
+/// showed last time, or one saved for its paths. A second window that shows
+/// a folder gets a saved workspace of its own, one no other window shows:
+/// one saved workspace for both would bring them back with the same size and
+/// place, and closing one window would leave the other out of the next
+/// restart. The workspace also names the folder's server on the host, and a
+/// second server with the first one's name would take its place, and the
+/// first window would lose its connection. In its own window, as when Zed
+/// connects again, the project takes the place of the one whose connection
+/// is gone, and keeps its workspace.
+async fn own_remote_workspace(
     connection_options: RemoteConnectionOptions,
-    paths: Vec<PathBuf>,
-    cx: &AsyncApp,
-) -> Task<Result<(WorkspaceId, Option<SerializedWorkspace>)>> {
+    paths: &[PathBuf],
+    saved_workspace: Option<WorkspaceId>,
+    target_window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Result<(
+    WorkspaceId,
+    Option<SerializedWorkspace>,
+    OpeningWorkspace,
+)> {
+    let shown_elsewhere = |cx: &mut AsyncApp| -> HashSet<WorkspaceId> {
+        cx.update(|cx| workspaces_kept_elsewhere(Some(target_window), cx))
+    };
+    // A project of the window keeps the saved workspace it shows: another
+    // open there, as from its sidebar, or the window's project that opened
+    // with the place it lent, takes another. One without a connection gives
+    // it to the project that takes its place.
+    let shown_in_target =
+        |cx: &mut AsyncApp| -> HashSet<WorkspaceId> { cx.update(|cx| shown_in_window(target_window, cx)) };
+    let mut shown_before = shown_elsewhere(cx);
+    shown_before.extend(shown_in_target(cx));
+    let restoring_session = cx.update(|cx| restoring_session(cx));
     let db = cx.update(|cx| WorkspaceDb::global(cx));
-    cx.background_spawn(async move {
-        let remote_connection_id = db
-            .get_or_create_remote_connection(connection_options)
-            .await?;
-
-        let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
-
-        let workspace_id = if let Some(workspace_id) =
-            serialized_workspace.as_ref().map(|workspace| workspace.id)
-        {
-            workspace_id
-        } else {
-            db.next_id().await?
-        };
-
-        Ok((workspace_id, serialized_workspace))
+    let opening = cx.update(|cx| OpeningWorkspaces::global(cx));
+    // The place the new window holds, which no other open claims meanwhile.
+    let lent_place = opening
+        .1
+        .lock()
+        .iter()
+        .find(|(_, window_id)| *window_id == target_window.window_id())
+        .map(|(workspace_id, _)| *workspace_id);
+    let paths = paths.to_vec();
+    let owned = cx.background_spawn({
+        let db = db.clone();
+        let opening = opening.clone();
+        let shown_elsewhere = shown_before;
+        async move {
+            let remote_connection_id = db
+                .get_or_create_remote_connection(connection_options)
+                .await?;
+            // The one asked for only with this host and these folders, as
+            // its group's project could have had others since; the rows of
+            // the folders on the host, also of the last session, tell.
+            let saved_workspace = saved_workspace.filter(|workspace_id| {
+                db.remote_workspace_ids_for_roots(&paths, remote_connection_id, false)
+                    .contains(workspace_id)
+            });
+            let candidates = saved_workspace.into_iter().chain(db.remote_workspace_ids_for_roots(
+                &paths,
+                remote_connection_id,
+                restoring_session.is_some(),
+            ));
+            for workspace_id in candidates {
+                if shown_elsewhere.contains(&workspace_id) {
+                    continue;
+                }
+                if lent_place == Some(workspace_id) {
+                    let Some(claim) = opening.take_over(workspace_id) else {
+                        continue;
+                    };
+                    if let Some(workspace) = db.workspace_for_id(workspace_id).filter(|workspace| {
+                        matches!(workspace.location, SerializedWorkspaceLocation::Remote(_))
+                    }) {
+                        return Ok((workspace_id, Some(workspace), claim));
+                    }
+                    continue;
+                }
+                if let Some((workspace, claim)) =
+                    claim_saved_workspace(&opening, &db, workspace_id, |workspace| {
+                        matches!(workspace.location, SerializedWorkspaceLocation::Remote(_))
+                    })
+                {
+                    return Ok((workspace_id, Some(workspace), claim));
+                }
+            }
+            let workspace_id = db.next_id().await?;
+            anyhow::Ok((workspace_id, None, opening.hold(workspace_id)))
+        }
     })
+    .await?;
+    // Another project that was opening with it may be in a window by now,
+    // after the windows were looked at, also in this one.
+    if shown_elsewhere(cx).contains(&owned.0) || shown_in_target(cx).contains(&owned.0) {
+        drop(owned);
+        let workspace_id = db.next_id().await?;
+        return Ok((workspace_id, None, opening.hold(workspace_id)));
+    }
+    Ok(owned)
 }
 
 pub fn join_in_room_project(
@@ -11739,10 +12371,25 @@ pub fn reload(cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Counts the quits prepared, so that the timer of one that didn't happen
+/// leaves the flag of a later one alone.
+static QUITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Zed prepares its windows to quit, bringing each to the front for its
+/// prompts; nothing should react to that as to you switching windows.
+pub fn is_quitting() -> bool {
+    QUITTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
 ) -> bool {
+    let quit = QUITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    QUITTING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Each window comes to the front while it is prepared, for its prompts.
+    let window_stack = cx.update(|cx| cx.window_stack());
     // If the user cancels any save prompt, then keep the app open.
     let mut prepared_windows = Vec::new();
     let mut cancelled = false;
@@ -11765,6 +12412,7 @@ pub async fn prepare_windows_to_quit(
     }
 
     if cancelled {
+        QUITTING.store(false, std::sync::atomic::Ordering::Relaxed);
         flush_windows_serialization(&prepared_windows, cx).await;
         for window in prepared_windows {
             window
@@ -11776,12 +12424,68 @@ pub async fn prepare_windows_to_quit(
         return false;
     }
 
+    // The session saves the order the windows had before, and they get it
+    // back, so that the window that was in front is in front again next
+    // time and has the keys while Zed quits. A window comes to the front
+    // only a moment after it is asked to on macOS.
+    let mut stack_saved = None;
+    if let Some(window_stack) = window_stack {
+        stack_saved = workspace_windows.first().and_then(|window| {
+            window
+                .update(cx, |multi_workspace, _, cx| {
+                    let session = multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .app_state()
+                        .session
+                        .clone();
+                    session.update(cx, |session, cx| {
+                        session.keep_window_stack(&window_stack, cx)
+                    })
+                })
+                .log_err()
+        });
+        for window in window_stack.iter().rev() {
+            window
+                .update(cx, |_, window, _| window.activate_window())
+                .log_err();
+        }
+    }
+
     // Flush all pending workspace serialization before quitting so that
     // session_id/window_id are up-to-date in the database.
     flush_windows_serialization(workspace_windows, cx).await;
+    if let Some(stack_saved) = stack_saved {
+        stack_saved.await;
+    }
+
+    // Zed quits or restarts right after this; when it is still running a
+    // while later, as after a restart that failed, it didn't, and the
+    // windows act as usual again.
+    cx.background_spawn({
+        let timer = cx.background_executor().timer(QUIT_GIVEN_UP_AFTER);
+        async move {
+            timer.await;
+            if QUITS.load(std::sync::atomic::Ordering::Relaxed) == quit {
+                QUITTING.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    })
+    .detach();
 
     true
 }
+
+const QUIT_GIVEN_UP_AFTER: Duration = Duration::from_secs(10);
+
+/// Asked before a window closes or Zed quits, with the window's workspaces,
+/// so that work running in them can be confirmed first. Resolves to whether
+/// to go on.
+pub struct ConfirmClose(
+    pub fn(&[Entity<Workspace>], CloseIntent, &mut Window, &mut App) -> Task<bool>,
+);
+
+impl Global for ConfirmClose {}
 
 pub(crate) async fn prepare_window_to_close(
     window: WindowHandle<MultiWorkspace>,
@@ -11803,6 +12507,16 @@ pub(crate) async fn prepare_window_to_close(
     let Some((originally_active, workspaces)) = active_and_workspaces else {
         return Ok(true);
     };
+
+    let confirmed = window.update(cx, |_, window, cx| {
+        let confirm = cx.try_global::<ConfirmClose>()?.0;
+        Some(confirm(&workspaces, close_intent, window, cx))
+    })?;
+    if let Some(confirmed) = confirmed
+        && !confirmed.await
+    {
+        return Ok(false);
+    }
 
     let mut prepared = anyhow::Ok(true);
     for workspace in workspaces {
@@ -11832,7 +12546,12 @@ pub(crate) async fn prepare_window_to_close(
                     });
                 }
             }
-            multi_workspace.activate(originally_active, None, window, cx);
+            // Activating the active workspace again would move the keys to
+            // its center pane, and the Claude sidebar saves at quit which
+            // tab has them.
+            if multi_workspace.workspace() != &originally_active {
+                multi_workspace.activate(originally_active, None, window, cx);
+            }
         })
         .log_err();
 
@@ -12279,23 +12998,157 @@ pub struct WorkspacePosition {
     pub window_bounds: Option<WindowBounds>,
     pub display: Option<Uuid>,
     pub centered_layout: bool,
+    /// The saved workspace the position comes from, which the new window
+    /// opens with ([`claim_saved_workspace_place`]).
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// Keeps the saved workspace whose place a new window took while its project
+/// connects, which can take seconds, and while it tries again: a second new
+/// window of the folder meanwhile takes another one's place, and no save
+/// deletes it. Lend it to the window ([`Self::lend_to`]) before its project
+/// opens, which takes the workspace over then; drop it once that opened.
+pub struct SavedWorkspacePlace {
+    claim: Option<OpeningWorkspace>,
+    lent: Option<WindowId>,
+}
+
+impl SavedWorkspacePlace {
+    /// Whether it holds the saved workspace of its position: another new
+    /// window may have claimed it since the position was read.
+    pub fn is_held(&self) -> bool {
+        self.claim.is_some()
+    }
+
+    /// The project of `window` opens with the saved workspace, which no
+    /// other open claims meanwhile.
+    pub fn lend_to(&mut self, window: WindowHandle<MultiWorkspace>) {
+        let Some(claim) = &self.claim else {
+            return;
+        };
+        if self.lent.is_none() {
+            (claim.0).1.lock().push((claim.1, window.window_id()));
+            self.lent = Some(window.window_id());
+        }
+    }
+}
+
+impl Drop for SavedWorkspacePlace {
+    fn drop(&mut self) {
+        if let (Some(claim), Some(window_id)) = (&self.claim, self.lent) {
+            (claim.0)
+                .1
+                .lock()
+                .retain(|lent| *lent != (claim.1, window_id));
+        }
+    }
+}
+
+pub fn claim_saved_workspace_place(
+    position: &WorkspacePosition,
+    cx: &mut App,
+) -> SavedWorkspacePlace {
+    let opening = OpeningWorkspaces::global(cx);
+    SavedWorkspacePlace {
+        claim: position
+            .workspace_id
+            .and_then(|workspace_id| opening.claim(workspace_id)),
+        lent: None,
+    }
+}
+
+/// The position of a new window of a folder on a host, with the saved
+/// workspace whose place it takes held. Another new window of the folder can
+/// claim that one between the read and the claim: then it reads again,
+/// without that one.
+pub async fn claim_remote_workspace_place(
+    connection_options: RemoteConnectionOptions,
+    paths: &[PathBuf],
+    saved_workspace: Option<WorkspaceId>,
+    cx: &mut AsyncApp,
+) -> Result<(WorkspacePosition, SavedWorkspacePlace)> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let position = cx
+            .update(|cx| {
+                remote_workspace_position_from_db(
+                    connection_options.clone(),
+                    paths,
+                    saved_workspace,
+                    cx,
+                )
+            })
+            .await?;
+        let place = cx.update(|cx| claim_saved_workspace_place(&position, cx));
+        if place.is_held() || position.workspace_id.is_none() {
+            return Ok((position, place));
+        }
+        if tries == 3 {
+            // Each read found a place another new window took meanwhile: the
+            // default place then, rather than over that window.
+            let kvp = cx.update(|cx| db::kvp::KeyValueStore::global(cx));
+            let default_bounds = cx
+                .background_spawn(async move { persistence::read_default_window_bounds(&kvp) })
+                .await;
+            let (window_bounds, display) = match window_bounds_env_override() {
+                Some(bounds) => (Some(WindowBounds::Windowed(bounds)), None),
+                None => default_bounds
+                    .map(|(display, bounds)| (Some(bounds), Some(display)))
+                    .unwrap_or_default(),
+            };
+            let position = WorkspacePosition {
+                window_bounds,
+                display,
+                centered_layout: false,
+                workspace_id: None,
+            };
+            return Ok((position, place));
+        }
+    }
 }
 
 pub fn remote_workspace_position_from_db(
     connection_options: RemoteConnectionOptions,
     paths_to_open: &[PathBuf],
+    saved_workspace: Option<WorkspaceId>,
     cx: &App,
 ) -> Task<Result<WorkspacePosition>> {
     let paths = paths_to_open.to_vec();
     let db = WorkspaceDb::global(cx);
     let kvp = db::kvp::KeyValueStore::global(cx);
+    // Another window's saved workspace isn't the new window's, which opens
+    // with one no other window shows (`own_remote_workspace`): neither one a
+    // project is opening with, as one whose place another new window took
+    // while it connects, nor while the last session's windows come back, one
+    // of theirs.
+    let mut shown_elsewhere = workspaces_kept_elsewhere(None, cx);
+    if let Some(opening) = cx.try_global::<OpeningWorkspaces>() {
+        shown_elsewhere.extend(opening.held().iter().copied());
+    }
+    let restoring_session = restoring_session(cx);
 
     cx.background_spawn(async move {
         let remote_connection_id = db
             .get_or_create_remote_connection(connection_options)
             .await
             .context("fetching serialized ssh project")?;
-        let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
+        let serialized_workspace = saved_workspace
+            .filter(|id| !shown_elsewhere.contains(id))
+            .and_then(|id| db.workspace_for_id(id))
+            .filter(|workspace| {
+                matches!(workspace.location, SerializedWorkspaceLocation::Remote(_))
+            })
+            .or_else(|| {
+                db.remote_workspace_ids_for_roots(
+                    &paths,
+                    remote_connection_id,
+                    restoring_session.is_some(),
+                )
+                .into_iter()
+                .find(|id| !shown_elsewhere.contains(id))
+                .and_then(|id| db.workspace_for_id(id))
+            });
 
         let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {
             (Some(WindowBounds::Windowed(bounds)), None)
@@ -12323,6 +13176,7 @@ pub fn remote_workspace_position_from_db(
             window_bounds,
             display,
             centered_layout,
+            workspace_id: serialized_workspace.map(|workspace| workspace.id),
         })
     })
 }
@@ -13099,6 +13953,45 @@ mod tests {
         cx.executor().run_until_parked();
         assert!(!cx.has_pending_prompt());
         assert!(!task.await.unwrap());
+    }
+
+    #[gpui::test]
+    async fn test_existing_workspace_of_the_requesting_window_comes_first(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "one": "" })).await;
+        let project_a = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let project_b = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let first_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+        let second_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_b, window, cx));
+        cx.run_until_parked();
+
+        let paths = [PathBuf::from(path!("/root"))];
+        let location = SerializedWorkspaceLocation::Local;
+        let mut async_cx = cx.to_async();
+        let (found, _) =
+            find_existing_workspace(&paths, &OpenOptions::default(), &location, &mut async_cx)
+                .await;
+        assert_eq!(found.map(|(window, _)| window), Some(first_window));
+
+        // The second window, as when it reconnects its project, finds its own
+        // and doesn't bring the first one forward.
+        let (found, _) = find_existing_workspace(
+            &paths,
+            &OpenOptions {
+                requesting_window: Some(second_window),
+                ..Default::default()
+            },
+            &location,
+            &mut async_cx,
+        )
+        .await;
+        assert_eq!(found.map(|(window, _)| window), Some(second_window));
     }
 
     #[gpui::test]

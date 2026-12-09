@@ -510,6 +510,13 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    // `zed claude <command>` drives the Claude sidebar of the running Zed,
+    // which parses the command. A path named "claude" opens as `zed ./claude`.
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("claude") {
+        claude::main(std::env::args().skip(2).collect());
+    }
+
     let args = Args::parse();
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
@@ -1288,6 +1295,86 @@ mod windows {
 
             Ok(App(path))
         }
+    }
+}
+
+/// The client of `zed claude`: it hands the command to the Claude sidebar
+/// of the running Zed over its socket and prints what comes back.
+#[cfg(unix)]
+mod claude {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    /// Named in `claude_sidebar::control` too.
+    const SOCKET_NAME: &str = "claude-control.sock";
+    const EXIT_FAILED: i32 = 1;
+    const EXIT_USAGE: i32 = 2;
+    const EXIT_NOT_RUNNING: i32 = 4;
+
+    pub fn main(mut args: Vec<String>) -> ! {
+        let mut data_dir = None;
+        if args.first().is_some_and(|arg| arg == "--user-data-dir") {
+            if args.len() < 2 {
+                exit(EXIT_USAGE, "--user-data-dir needs a folder");
+            }
+            data_dir = Some(args.remove(1));
+            args.remove(0);
+        } else if let Some(dir) = args
+            .first()
+            .and_then(|arg| arg.strip_prefix("--user-data-dir="))
+        {
+            data_dir = Some(dir.to_string());
+            args.remove(0);
+        }
+        if let Some(dir) = &data_dir {
+            // A folder that isn't there has no Zed, and setting it would
+            // make it.
+            if !Path::new(dir).is_dir() {
+                exit(EXIT_NOT_RUNNING, &format!("no Zed uses {dir}: it isn't a folder"));
+            }
+            paths::set_custom_data_dir(dir);
+        }
+        let path = paths::data_dir().join(SOCKET_NAME);
+        let mut stream = match UnixStream::connect(&path) {
+            Ok(stream) => stream,
+            Err(error) => exit(
+                EXIT_NOT_RUNNING,
+                &format!(
+                    "Zed isn't running with the data folder {}: {error}",
+                    paths::data_dir().display()
+                ),
+            ),
+        };
+        let request = serde_json::json!({ "argv": args }).to_string();
+        if let Err(error) = writeln!(stream, "{request}") {
+            exit(EXIT_FAILED, &format!("sending the command to Zed: {error}"));
+        }
+        let mut stdout = std::io::stdout();
+        for line in BufReader::new(&stream).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if let Some(text) = message.get("out").and_then(|text| text.as_str()) {
+                // A reader that went away, as `head` does, ends the command.
+                if writeln!(stdout, "{text}").is_err() {
+                    std::process::exit(0);
+                }
+            } else if let Some(text) = message.get("err").and_then(|text| text.as_str()) {
+                eprintln!("{text}");
+            } else if let Some(code) = message.get("exit").and_then(|code| code.as_i64()) {
+                std::process::exit(i32::try_from(code).unwrap_or(EXIT_FAILED));
+            }
+        }
+        exit(EXIT_FAILED, "Zed closed the connection before the command finished")
+    }
+
+    fn exit(code: i32, message: &str) -> ! {
+        eprintln!("{message}");
+        std::process::exit(code)
     }
 }
 

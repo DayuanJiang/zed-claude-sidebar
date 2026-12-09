@@ -50,7 +50,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use util::paths::{PathStyle, RemotePathBuf};
@@ -66,6 +66,8 @@ pub struct MockRemoteConnection {
     options: MockConnectionOptions,
     server_channel: Arc<ChannelClient>,
     server_cx: SendableCx,
+    /// Set by `simulate_hang` until the proxy starts again.
+    hung: Arc<AtomicBool>,
 }
 
 /// Wrapper to pass `AsyncApp` across thread boundaries in tests.
@@ -169,6 +171,7 @@ impl MockConnection {
             options: opts.clone(),
             server_channel: server_client.clone(),
             server_cx: SendableCx::new(server_cx),
+            hung: Arc::default(),
         });
 
         let (tx, rx) = oneshot::channel();
@@ -248,6 +251,10 @@ impl RemoteConnection for MockRemoteConnection {
             .reconnect(incoming_rx, outgoing_tx, &self.server_cx.get(cx));
     }
 
+    fn simulate_hang(&self) {
+        self.hung.store(true, Ordering::SeqCst);
+    }
+
     fn start_proxy(
         &self,
         _unique_identifier: String,
@@ -266,6 +273,8 @@ impl RemoteConnection for MockRemoteConnection {
             server_outgoing_tx,
             &self.server_cx.get(cx),
         );
+        let hung = self.hung.clone();
+        hung.store(false, Ordering::SeqCst);
 
         cx.background_spawn(async move {
             loop {
@@ -274,6 +283,9 @@ impl RemoteConnection for MockRemoteConnection {
                         let Some(server_to_client) = server_to_client else {
                             return Ok(1)
                         };
+                        if hung.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         connection_activity_tx.try_send(()).ok();
                         client_incoming_tx.send(server_to_client).await.ok();
                     }
@@ -281,6 +293,9 @@ impl RemoteConnection for MockRemoteConnection {
                         let Some(client_to_server) = client_to_server else {
                             return Ok(1)
                         };
+                        if hung.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         server_incoming_tx.send(client_to_server).await.ok();
                     }
                 }

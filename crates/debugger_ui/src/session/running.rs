@@ -1363,6 +1363,8 @@ impl RunningState {
             show_command: false,
             show_rerun: false,
             save: task::SaveStrategy::default(),
+            sized_before_drawn: false,
+            without_python_activation: false,
         };
 
         let workspace = self.workspace.clone();

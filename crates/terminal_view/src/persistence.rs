@@ -43,14 +43,34 @@ fn build_serialized_pane_group(
             members,
             flexes,
             bounding_boxes: _,
-        }) => SerializedPaneGroup::Group {
-            axis: SerializedAxis(*axis),
-            children: members
+        }) => {
+            let flexes = flexes.lock().clone();
+            // A pane that only holds tabs which aren't saved, such as tasks,
+            // would come back holding a new shell, one more after every
+            // restart.
+            let (mut children, flexes): (Vec<_>, Vec<_>) = members
                 .iter()
-                .map(|member| build_serialized_pane_group(member, active_pane, cx))
-                .collect::<Vec<_>>(),
-            flexes: Some(flexes.lock().clone()),
-        },
+                .zip(flexes)
+                .map(|(member, flex)| (build_serialized_pane_group(member, active_pane, cx), flex))
+                .filter(|(child, _)| !child.is_empty())
+                .unzip();
+            if children.len() > 1 {
+                SerializedPaneGroup::Group {
+                    axis: SerializedAxis(*axis),
+                    children,
+                    flexes: Some(flexes),
+                }
+            } else {
+                children
+                    .pop()
+                    .unwrap_or(SerializedPaneGroup::Pane(SerializedPane {
+                        active: true,
+                        children: Vec::new(),
+                        active_item: None,
+                        pinned_count: 0,
+                    }))
+            }
+        }
         Member::Pane(pane_handle) => {
             SerializedPaneGroup::Pane(serialize_pane(pane_handle, pane_handle == active_pane, cx))
         }
@@ -64,7 +84,8 @@ fn serialize_pane(pane: &Entity<Pane>, active: bool, cx: &mut App) -> Serialized
         .items()
         .filter_map(|item| {
             let terminal_view = item.act_as::<TerminalView>(cx)?;
-            if terminal_view.read(cx).terminal().read(cx).task().is_some() {
+            let terminal = terminal_view.read(cx).terminal().read(cx);
+            if terminal.task().is_some() || !terminal.restorable() {
                 None
             } else {
                 let id = item.item_id().as_u64();
@@ -349,6 +370,20 @@ pub(crate) struct SerializedTerminalPanel {
     pub active_item_id: Option<u64>,
 }
 
+impl SerializedTerminalPanel {
+    /// Whether the panel was saved as one pane without a tab, as one that
+    /// held only tabs that aren't saved.
+    pub(crate) fn has_no_tabs(&self) -> bool {
+        match &self.items {
+            SerializedItems::NoSplits(item_ids) => item_ids.is_empty(),
+            SerializedItems::WithSplits(SerializedPaneGroup::Pane(pane)) => {
+                pane.children.is_empty()
+            }
+            SerializedItems::WithSplits(SerializedPaneGroup::Group { .. }) => false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum SerializedItems {
@@ -365,6 +400,17 @@ pub(crate) enum SerializedPaneGroup {
         flexes: Option<Vec<f32>>,
         children: Vec<SerializedPaneGroup>,
     },
+}
+
+impl SerializedPaneGroup {
+    fn is_empty(&self) -> bool {
+        match self {
+            SerializedPaneGroup::Pane(pane) => pane.children.is_empty(),
+            SerializedPaneGroup::Group { children, .. } => {
+                children.iter().all(SerializedPaneGroup::is_empty)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

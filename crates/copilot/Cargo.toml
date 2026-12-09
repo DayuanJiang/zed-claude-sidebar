@@ -25,6 +25,7 @@ test-support = [
 
 [dependencies]
 anyhow.workspace = true
+client.workspace = true
 collections.workspace = true
 command_palette_hooks.workspace = true
 copilot_chat.workspace = true

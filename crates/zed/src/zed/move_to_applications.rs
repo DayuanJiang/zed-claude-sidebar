@@ -207,9 +207,10 @@ impl Render for InstallingZedModal {
     }
 }
 
-fn should_offer_to_move(app_path: &Path) -> bool {
-    app_path.starts_with(Path::new("/Volumes"))
-        || app_path.to_string_lossy().contains("/AppTranslocation/")
+// This fork is built and run from a /Volumes drive, and moving it would
+// replace the official Zed in /Applications, so never offer to move it.
+fn should_offer_to_move(_app_path: &Path) -> bool {
+    false
 }
 
 async fn move_to_applications(app_path: &Path, cx: &mut AsyncWindowContext) -> Result<()> {

@@ -176,6 +176,12 @@ impl BackgroundExecutor {
         self.inner.scheduler().clock().now()
     }
 
+    /// The time of day, which goes on while the machine sleeps: on macOS
+    /// [`Self::now`] stands still then. The fake clock's in tests.
+    pub fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.inner.scheduler().clock().utc_now()
+    }
+
     /// Returns a task that will complete after the given duration.
     /// Depending on other concurrent tasks the elapsed duration may be longer
     /// than requested.

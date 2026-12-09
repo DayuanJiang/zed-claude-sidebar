@@ -735,6 +735,9 @@
       "cmd-j": "workspace::ToggleBottomDock",
       "cmd-alt-j": "multi_workspace::ToggleWorkspaceSidebar",
       "cmd-alt-;": "multi_workspace::FocusWorkspaceSidebar",
+      "cmd-alt-u": "claude_sidebar::OpenNextWaitingSession",
+      "cmd-alt-n": "claude_sidebar::NewSession",
+      "cmd-alt-shift-o": "claude_sidebar::OpenSearch",
       "alt-cmd-y": "workspace::ToggleAllDocks",
       // For 0px parameter, uses UI font size value.
       "ctrl-alt-0": "workspace::ResetActiveDockSize",
@@ -987,6 +990,90 @@
       "cmd-shift-f8": "editor::GoToPreviousHunk",
       "ctrl-enter": "assistant::InlineAssist",
       "ctrl-:": "editor::ToggleInlayHints",
+    },
+  },
+  {
+    "context": "TerminalInputBox > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "terminal::SendInput",
+      "shift-enter": "editor::Newline",
+      "ctrl-g": "terminal::ToggleInputFocus",
+    },
+  },
+  {
+    "context": "ClaudeInputBox > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "agent::Chat",
+      "shift-enter": "editor::Newline",
+      "cmd-shift-enter": "agent::SendImmediately",
+      "shift-tab": "claude_sidebar::CycleMode",
+      "ctrl-g": "terminal::ToggleInputFocus",
+      // Claude's own keys, see "Keys" in crates/claude_sidebar/DESIGN.md.
+      "ctrl-c": "claude_sidebar::Interrupt",
+      "ctrl-o": "claude_sidebar::ShowTranscript",
+      "ctrl-t": "claude_sidebar::ToggleTasks",
+      "ctrl-r": "claude_sidebar::SearchHistory",
+      "ctrl-l": "claude_sidebar::RedrawScreen",
+      "ctrl-x ctrl-k": "claude_sidebar::StopBackgroundAgents",
+      "alt-p": "claude_sidebar::PickModel",
+      "alt-t": "claude_sidebar::ToggleThinking",
+      "alt-o": "claude_sidebar::ToggleFastMode",
+      "alt-m": "claude_sidebar::CycleMode",
+      "ctrl-u": "editor::DeleteToBeginningOfLine",
+      "ctrl-j": "editor::Newline",
+      "ctrl-x ctrl-s": "claude_sidebar::SendQueuedNow",
+    },
+  },
+  {
+    // The box shows the first line of a suggestion only; Tab takes that one.
+    "context": "ClaudeInputBox > Editor && edit_prediction && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "editor::AcceptNextLineEditPrediction",
+    },
+  },
+  {
+    "context": "(ClaudeInputBox && history) > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "up": "claude_sidebar::PreviousMessage",
+      "down": "claude_sidebar::NextMessage",
+      "ctrl-b": "claude_sidebar::RunInBackground",
+    },
+  },
+  {
+    "context": "(ClaudeInputBox && empty) > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      // With nothing to send right away, what Claude queued goes right away.
+      "cmd-shift-enter": "claude_sidebar::SendQueuedNow",
+    },
+  },
+  {
+    // Claude's screen says "ctrl+b to run in background".
+    "context": "(ClaudeInputBox && background) > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-b": "claude_sidebar::RunInBackground",
+    },
+  },
+  {
+    "context": "Terminal && input_box",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-g": "terminal::ToggleInputFocus",
+    },
+  },
+  {
+    // In a Claude session's tab, its box, the Claude sidebar and the switcher
+    // itself, Ctrl-Tab goes through the Claude sessions you looked at last;
+    // elsewhere it stays the tab switcher.
+    "context": "(Terminal && input_area) || ClaudeInputBox || ClaudeSidebar || ClaudeSessionSwitcher",
+    "bindings": {
+      "ctrl-tab": "claude_sidebar::ToggleSessionSwitcher",
+      "ctrl-shift-tab": "claude_sidebar::ToggleSessionSwitcherBack",
     },
   },
   {
@@ -1672,6 +1759,31 @@
     },
   },
   {
+    "context": "PdfViewer",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-=": "pdf_viewer::ZoomIn",
+      "cmd-+": "pdf_viewer::ZoomIn",
+      "cmd--": "pdf_viewer::ZoomOut",
+      "cmd-0": "pdf_viewer::FitWidth",
+      "cmd-1": "pdf_viewer::ActualSize",
+      "up": "pdf_viewer::ScrollUp",
+      "down": "pdf_viewer::ScrollDown",
+      "left": "pdf_viewer::ScrollLeft",
+      "right": "pdf_viewer::ScrollRight",
+      "pageup": "pdf_viewer::PageUp",
+      "shift-space": "pdf_viewer::PageUp",
+      "pagedown": "pdf_viewer::PageDown",
+      "space": "pdf_viewer::PageDown",
+      "home": "pdf_viewer::ScrollToTop",
+      "cmd-up": "pdf_viewer::ScrollToTop",
+      "end": "pdf_viewer::ScrollToBottom",
+      "cmd-down": "pdf_viewer::ScrollToBottom",
+      "cmd-c": "pdf_viewer::Copy",
+      "cmd-a": "pdf_viewer::SelectAll",
+    },
+  },
+  {
     "context": "RunModal",
     "bindings": {
       "cmd-1": "new_process_modal::ActivateTaskTab",
@@ -1767,6 +1879,35 @@
       "cmd-enter": "skill_creator::SaveSkill",
       "tab": "skill_creator::FocusNextField",
       "shift-tab": "skill_creator::FocusPreviousField",
+    },
+  },
+  {
+    // Every editor inside the remote projects modal (search box, new-folder
+    // name, password prompt): without these, escape stops at the workspace.
+    "context": "RemoteServerModal > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "cmd-enter": "menu::SecondaryConfirm",
+      "tab": "remote_servers::TogglePane",
+      "shift-tab": "remote_servers::TogglePane",
+      "cmd-n": "remote_servers::NewFolder",
+      "cmd-r": "remote_servers::RefreshListing",
+    },
+  },
+  {
+    // Only the search box gives its arrow keys to the lists; the other
+    // editors keep them for their cursor.
+    "context": "RemoteServerSearch > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "right": "menu::SelectChild",
+      "left": "menu::SelectParent",
+      "backspace": "remote_servers::DeleteOrGoUp",
+      "cmd-d": "remote_servers::MakeDefaultFolder",
     },
   },
 ]

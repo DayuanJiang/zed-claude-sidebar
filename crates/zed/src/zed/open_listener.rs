@@ -590,11 +590,18 @@ pub async fn handle_cli_connection(
                 wait,
                 wsl,
                 mut open_behavior,
-                env,
+                mut env,
                 user_data_dir: _,
                 dev_container,
                 cwd,
             } => {
+                // The `zed` command sends its environment along, and the
+                // project's terminals use it.
+                if let Some(env) = env.as_mut() {
+                    for name in claude_sidebar::INHERITED_SESSION_VARS {
+                        env.remove(*name);
+                    }
+                }
                 if !urls.is_empty() {
                     cx.update(|cx| {
                         match OpenRequest::parse(
@@ -610,6 +617,9 @@ pub async fn handle_cli_connection(
                         ) {
                             Ok(open_request) => {
                                 cx.activate(true);
+                                // The last session's windows don't come back
+                                // for a link either.
+                                workspace::mark_session_restored_unless_restoring();
                                 handle_open_request(open_request, app_state.clone(), cx);
                                 responses.send(CliResponse::Exit { status: 0 }).log_err();
                             }
@@ -850,6 +860,8 @@ async fn open_workspaces(
     {
         return restore_or_create_workspace(app_state, cx).await;
     }
+    // The last session's windows don't come back then.
+    workspace::mark_session_restored_unless_restoring();
 
     let grouped_locations: Vec<(SerializedWorkspaceLocation, PathList)> =
         if paths.is_empty() && diff_paths.is_empty() {

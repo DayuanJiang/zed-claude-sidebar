@@ -1397,6 +1397,9 @@ pub struct SshConnection {
     pub projects: collections::BTreeSet<RemoteProject>,
     /// Name to use for this server in UI.
     pub nickname: Option<String>,
+    /// Folder whose subfolders are offered as projects in the remote projects
+    /// window, for example "~/Dev". Defaults to the home folder.
+    pub projects_root: Option<String>,
     // By default Zed will download the binary to the host directly.
     // If this is set to true, Zed will download the binary to your local machine,
     // and then upload it over the SSH connection. Useful if your SSH server has

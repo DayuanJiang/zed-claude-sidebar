@@ -48,12 +48,12 @@ pub struct LogStore {
     projects: HashMap<WeakEntity<Project>, ProjectState>,
     pub language_servers: HashMap<LanguageServerLogKey, LanguageServerState>,
     io_tx: mpsc::UnboundedSender<(LanguageServerLogKey, IoKind, String, Instant)>,
+    copilot_log_subscription: Option<(Weak<LanguageServer>, lsp::Subscription)>,
 }
 
 struct ProjectState {
     _subscriptions: [Subscription; 2],
     copilot_server_id: Option<LanguageServerId>,
-    copilot_log_subscription: Option<lsp::Subscription>,
 }
 
 pub trait Message: AsRef<str> {
@@ -447,6 +447,7 @@ impl LogStore {
 
             on_headless_host,
             io_tx,
+            copilot_log_subscription: None,
         };
         cx.spawn(async move |log_store, cx| {
             while let Some((server_key, io_kind, message, observed_at)) = io_rx.next().await {
@@ -643,7 +644,6 @@ impl LogStore {
                     }),
                 ],
                 copilot_server_id: None,
-                copilot_log_subscription: None,
             },
         );
     }
@@ -1052,7 +1052,6 @@ impl LogStore {
             return Some(());
         }
 
-        project_state.copilot_log_subscription = None;
         let previous_server_id = project_state.copilot_server_id.take();
         if previous_server_id != current_server_id
             && let Some(previous_server_id) = previous_server_id
@@ -1066,21 +1065,46 @@ impl LogStore {
             return Some(());
         };
         let server_id = server.server_id();
-        let server_key = LanguageServerLogKey::new(server_kind.clone(), server_id);
-        let weak_log_store = cx.weak_entity();
-        let log_subscription =
-            server.on_notification::<lsp::notification::LogMessage, _>(move |params, cx| {
-                weak_log_store
-                    .update(cx, |log_store, cx| {
-                        log_store.add_language_server_log(
-                            &server_key,
-                            MessageType::LOG,
-                            &params.message,
-                            cx,
-                        );
-                    })
-                    .ok();
-            });
+        // One Copilot server serves every project, and a server takes one
+        // handler per method, so this one adds each message to the log of
+        // every project that shows the server.
+        let subscribed = self
+            .copilot_log_subscription
+            .as_ref()
+            .and_then(|(subscribed, _)| subscribed.upgrade())
+            .is_some_and(|subscribed| Arc::ptr_eq(&subscribed, &server));
+        if !subscribed {
+            let weak_log_store = cx.weak_entity();
+            let log_subscription =
+                server.on_notification::<lsp::notification::LogMessage, _>(move |params, cx| {
+                    weak_log_store
+                        .update(cx, |log_store, cx| {
+                            let server_keys = log_store
+                                .projects
+                                .iter()
+                                .filter(|(_, state)| state.copilot_server_id == Some(server_id))
+                                .map(|(project, _)| {
+                                    LanguageServerLogKey::new(
+                                        LanguageServerKind::Supplementary {
+                                            project: project.clone(),
+                                        },
+                                        server_id,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            for server_key in server_keys {
+                                log_store.add_language_server_log(
+                                    &server_key,
+                                    MessageType::LOG,
+                                    &params.message,
+                                    cx,
+                                );
+                            }
+                        })
+                        .ok();
+                });
+            self.copilot_log_subscription = Some((Arc::downgrade(&server), log_subscription));
+        }
         self.add_language_server(
             server_kind,
             server_id,
@@ -1092,7 +1116,6 @@ impl LogStore {
 
         let project_state = self.projects.get_mut(project)?;
         project_state.copilot_server_id = Some(server_id);
-        project_state.copilot_log_subscription = Some(log_subscription);
         Some(())
     }
 }

@@ -1,3 +1,4 @@
+pub mod host_files;
 pub mod json_log;
 pub mod protocol;
 pub mod proxy;

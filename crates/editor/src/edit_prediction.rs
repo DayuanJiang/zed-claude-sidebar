@@ -990,7 +990,7 @@ impl Editor {
                 && !self.edit_predictions_hidden_for_vim_mode;
 
             let display_mode = if all_edits_insertions_or_deletions(&edits, &multibuffer) {
-                if provider.show_tab_accept_marker() {
+                if provider.show_tab_accept_marker() && self.show_tab_accept_marker {
                     EditDisplayMode::TabAccept
                 } else {
                     EditDisplayMode::Inline
@@ -1344,7 +1344,11 @@ impl Editor {
                 .child(Label::new("...").size(LabelSize::Small)),
         };
 
-        let completion = if is_refreshing || self.active_edit_prediction.is_none() {
+        // Only while a prediction loads: with none on its way the strip is
+        // still, or the window is drawn again each frame for as long as the
+        // menu is open (the Claude sidebar's message box with its command
+        // menu open and Copilot idle, 2026-11-18).
+        let completion = if is_refreshing {
             completion
                 .with_animation(
                     "loading-completion",

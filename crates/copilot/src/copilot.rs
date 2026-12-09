@@ -7,6 +7,7 @@ use crate::request::{
 };
 use ::fs::Fs;
 use anyhow::{Context as _, Result, anyhow};
+use client::TelemetrySettings;
 use collections::{HashMap, HashSet};
 use command_palette_hooks::CommandPaletteFilter;
 use futures::future;
@@ -17,9 +18,9 @@ use gpui::{
 };
 use language::language_settings::{AllLanguageSettings, CopilotSettings};
 use language::{
-    Anchor, Bias, Buffer, BufferSnapshot, Language, PointUtf16, ToPointUtf16,
+    Anchor, Bias, Buffer, BufferSnapshot, Language, PointUtf16, ToPointUtf16, Unclipped,
     language_settings::{EditPredictionProvider, all_language_settings},
-    point_to_lsp, range_from_lsp,
+    point_to_lsp,
 };
 use lsp::{LanguageServer, LanguageServerBinary, LanguageServerId, LanguageServerName};
 use node_runtime::{NodeRuntime, VersionStrategy};
@@ -140,6 +141,9 @@ struct RegisteredBuffer {
     language_id: String,
     snapshot: BufferSnapshot,
     snapshot_version: i32,
+    /// The text the server has around the buffer's own, see
+    /// [`Copilot::set_hidden_text`].
+    hidden: HiddenText,
     _subscriptions: [gpui::Subscription; 2],
     pending_buffer_change: Task<Option<()>>,
 }
@@ -149,11 +153,15 @@ impl RegisteredBuffer {
         &mut self,
         buffer: &Entity<Buffer>,
         cx: &mut Context<Copilot>,
-    ) -> oneshot::Receiver<(i32, BufferSnapshot)> {
+    ) -> oneshot::Receiver<(i32, BufferSnapshot, HiddenText)> {
         let (done_tx, done_rx) = oneshot::channel();
 
         if buffer.read(cx).version() == self.snapshot.version {
-            let _ = done_tx.send((self.snapshot_version, self.snapshot.clone()));
+            let _ = done_tx.send((
+                self.snapshot_version,
+                self.snapshot.clone(),
+                self.hidden.clone(),
+            ));
         } else {
             let buffer = buffer.downgrade();
             let id = buffer.entity_id();
@@ -171,7 +179,7 @@ impl RegisteredBuffer {
                     .ok()??;
                 let new_snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot()).ok()?;
 
-                let content_changes = cx
+                let edits = cx
                     .background_spawn({
                         let new_snapshot = new_snapshot.clone();
                         async move {
@@ -180,17 +188,10 @@ impl RegisteredBuffer {
                                 .map(|edit| {
                                     let edit_start = edit.new.start.0;
                                     let edit_end = edit_start + (edit.old.end.0 - edit.old.start.0);
-                                    let new_text = new_snapshot
+                                    let new_text: String = new_snapshot
                                         .text_for_range(edit.new.start.1..edit.new.end.1)
                                         .collect();
-                                    lsp::TextDocumentContentChangeEvent {
-                                        range: Some(lsp::Range::new(
-                                            point_to_lsp(edit_start),
-                                            point_to_lsp(edit_end),
-                                        )),
-                                        range_length: None,
-                                        text: new_text,
-                                    }
+                                    (edit_start..edit_end, new_text)
                                 })
                                 .collect::<Vec<_>>()
                         }
@@ -201,6 +202,19 @@ impl RegisteredBuffer {
                     .update(cx, |copilot, _| {
                         let server = copilot.server.as_authenticated().log_err()?;
                         let buffer = server.registered_buffers.get_mut(&id)?;
+                        // The hidden text can change while the edits are read.
+                        let shift = buffer.hidden.shift();
+                        let content_changes = edits
+                            .into_iter()
+                            .map(|(range, text)| lsp::TextDocumentContentChangeEvent {
+                                range: Some(lsp::Range::new(
+                                    server_point(range.start, shift),
+                                    server_point(range.end, shift),
+                                )),
+                                range_length: None,
+                                text,
+                            })
+                            .collect::<Vec<_>>();
                         if !content_changes.is_empty() {
                             buffer.snapshot_version += 1;
                             buffer.snapshot = new_snapshot;
@@ -217,7 +231,11 @@ impl RegisteredBuffer {
                                 )
                                 .ok();
                         }
-                        let _ = done_tx.send((buffer.snapshot_version, buffer.snapshot.clone()));
+                        let _ = done_tx.send((
+                            buffer.snapshot_version,
+                            buffer.snapshot.clone(),
+                            buffer.hidden.clone(),
+                        ));
                         Some(())
                     })
                     .ok()?;
@@ -242,6 +260,8 @@ pub struct Copilot {
     node_runtime: NodeRuntime,
     server: CopilotServer,
     buffers: HashSet<WeakEntity<Buffer>>,
+    /// See [`Copilot::set_hidden_text`].
+    hidden_texts: HashMap<EntityId, (WeakEntity<Buffer>, HiddenText)>,
     server_id: LanguageServerId,
     _subscriptions: Vec<Subscription>,
 }
@@ -263,8 +283,7 @@ impl GlobalCopilotAuth {
         node_runtime: NodeRuntime,
         cx: &mut App,
     ) -> GlobalCopilotAuth {
-        let auth =
-            GlobalCopilotAuth(cx.new(|cx| Copilot::new(None, server_id, fs, node_runtime, cx)));
+        let auth = GlobalCopilotAuth(cx.new(|cx| Copilot::new(server_id, fs, node_runtime, cx)));
         cx.set_global(auth.clone());
         auth
     }
@@ -311,30 +330,17 @@ pub(crate) struct CopilotEditPrediction {
     pub(crate) command: Option<lsp::Command>,
     pub(crate) snapshot: BufferSnapshot,
     pub(crate) source: CompletionSource,
+    /// Where the server had the buffer's text when it answered.
+    pub(crate) shift: Shift,
 }
 
 impl Copilot {
     pub fn new(
-        project: Option<Entity<Project>>,
         new_server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
         node_runtime: NodeRuntime,
         cx: &mut Context<Self>,
     ) -> Self {
-        let send_focus_notification = project.map(|project| {
-            cx.subscribe(&project, |this, project, e: &project::Event, cx| {
-                if let project::Event::ActiveEntryChanged(new_entry) = e
-                    && let Ok(running) = this.server.as_authenticated()
-                {
-                    let uri = new_entry
-                        .and_then(|id| project.read(cx).path_for_entry(id, cx))
-                        .and_then(|entry| project.read(cx).absolute_path(&entry, cx))
-                        .and_then(|abs_path| lsp::Uri::from_file_path(abs_path).ok());
-
-                    _ = running.lsp.notify::<DidFocus>(DidFocusParams { uri });
-                }
-            })
-        });
         let global_authentication_events =
             cx.try_global::<GlobalCopilotAuth>().cloned().map(|auth| {
                 cx.subscribe(&auth.0, |_, _, _: &Event, cx| {
@@ -370,7 +376,6 @@ impl Copilot {
                 })
             });
         let _subscriptions = std::iter::once(cx.on_app_quit(Self::shutdown_language_server))
-            .chain(send_focus_notification)
             .chain(global_authentication_events)
             .collect();
         let mut this = Self {
@@ -379,6 +384,7 @@ impl Copilot {
             node_runtime,
             server: CopilotServer::Disabled,
             buffers: Default::default(),
+            hidden_texts: Default::default(),
             _subscriptions,
         };
         this.start_copilot(true, false, cx);
@@ -518,7 +524,6 @@ impl Copilot {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fake(cx: &mut gpui::TestAppContext) -> (Entity<Self>, lsp::FakeLanguageServer) {
         use fs::FakeFs;
-        use gpui::Subscription;
         use lsp::FakeLanguageServer;
         use node_runtime::NodeRuntime;
 
@@ -534,7 +539,6 @@ impl Copilot {
             &mut cx.to_async(),
         );
         let node_runtime = NodeRuntime::unavailable();
-        let send_focus_notification = Subscription::new(|| {});
         let this = cx.new(|cx| Self {
             server_id: LanguageServerId(0),
             fs: FakeFs::new(cx.background_executor().clone()),
@@ -544,11 +548,9 @@ impl Copilot {
                 sign_in_status: SignInStatus::Authorized,
                 registered_buffers: Default::default(),
             }),
-            _subscriptions: vec![
-                send_focus_notification,
-                cx.on_app_quit(Self::shutdown_language_server),
-            ],
+            _subscriptions: vec![cx.on_app_quit(Self::shutdown_language_server)],
             buffers: Default::default(),
+            hidden_texts: Default::default(),
         });
         (this, fake_server)
     }
@@ -871,6 +873,90 @@ impl Copilot {
         }
     }
 
+    /// Tells the server about the file that becomes active in `project`,
+    /// until the subscription is dropped. One server serves every project.
+    pub fn watch_project(
+        &mut self,
+        project: &Entity<Project>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(project, |this, project, event: &project::Event, cx| {
+            if let project::Event::ActiveEntryChanged(new_entry) = event
+                && let Ok(running) = this.server.as_authenticated()
+            {
+                let uri = new_entry
+                    .and_then(|id| project.read(cx).path_for_entry(id, cx))
+                    .and_then(|entry| project.read(cx).absolute_path(&entry, cx))
+                    .and_then(|abs_path| lsp::Uri::from_file_path(abs_path).ok());
+
+                running
+                    .lsp
+                    .notify::<DidFocus>(DidFocusParams { uri })
+                    .log_err();
+            }
+        })
+    }
+
+    /// Gives the server `hidden` as text around `buffer`'s own, such as the
+    /// conversation a message box replies to, for what it suggests. The
+    /// buffer itself doesn't change, and suggestions that would change the
+    /// hidden text are dropped.
+    pub fn set_hidden_text(&mut self, buffer: &Entity<Buffer>, hidden: HiddenText) {
+        let id = buffer.entity_id();
+        // Also those of buffers released before the server knew them.
+        self.hidden_texts
+            .retain(|_, (buffer, _)| buffer.is_upgradable());
+        if hidden.is_empty() {
+            self.hidden_texts.remove(&id);
+        } else {
+            self.hidden_texts
+                .insert(id, (buffer.downgrade(), hidden.clone()));
+        }
+        let Ok(server) = self.server.as_authenticated() else {
+            return;
+        };
+        let Some(registered) = server.registered_buffers.get_mut(&id) else {
+            return;
+        };
+        if registered.hidden == hidden {
+            return;
+        }
+        let old_shift = registered.hidden.shift();
+        let buffer_end = server_point(registered.snapshot.max_point_utf16(), old_shift);
+        // Requests made for the old text carry its version, which the
+        // server then turns down.
+        registered.snapshot_version += 1;
+        server
+            .lsp
+            .notify::<lsp::notification::DidChangeTextDocument>(lsp::DidChangeTextDocumentParams {
+                text_document: lsp::VersionedTextDocumentIdentifier::new(
+                    registered.uri.clone(),
+                    registered.snapshot_version,
+                ),
+                // The end first, so that the start stays where it is.
+                content_changes: vec![
+                    lsp::TextDocumentContentChangeEvent {
+                        range: Some(lsp::Range::new(
+                            buffer_end,
+                            position_after(buffer_end, &registered.hidden.after),
+                        )),
+                        range_length: None,
+                        text: hidden.after.to_string(),
+                    },
+                    lsp::TextDocumentContentChangeEvent {
+                        range: Some(lsp::Range::new(
+                            lsp::Position::new(0, 0),
+                            lsp::Position::new(old_shift.rows, old_shift.columns),
+                        )),
+                        range_length: None,
+                        text: hidden.before.to_string(),
+                    },
+                ],
+            })
+            .ok();
+        registered.hidden = hidden;
+    }
+
     pub fn register_buffer(&mut self, buffer: &Entity<Buffer>, cx: &mut Context<Self>) {
         let weak_buffer = buffer.downgrade();
         self.buffers.insert(weak_buffer.clone());
@@ -893,6 +979,11 @@ impl Copilot {
                 };
                 let language_id = id_for_language(buffer.read(cx).language());
                 let snapshot = buffer.read(cx).snapshot();
+                let hidden = self
+                    .hidden_texts
+                    .get(&buffer.entity_id())
+                    .map(|(_, hidden)| hidden.clone())
+                    .unwrap_or_default();
                 server
                     .notify::<lsp::notification::DidOpenTextDocument>(
                         lsp::DidOpenTextDocumentParams {
@@ -900,7 +991,7 @@ impl Copilot {
                                 uri: uri.clone(),
                                 language_id: language_id.clone(),
                                 version: 0,
-                                text: snapshot.text(),
+                                text: hidden.around(&snapshot.text()),
                             },
                         },
                     )
@@ -911,6 +1002,7 @@ impl Copilot {
                     language_id,
                     snapshot,
                     snapshot_version: 0,
+                    hidden,
                     pending_buffer_change: Task::ready(Some(())),
                     _subscriptions: [
                         cx.subscribe(buffer, |this, buffer, event, cx| {
@@ -918,6 +1010,7 @@ impl Copilot {
                         }),
                         cx.observe_release(buffer, move |this, _buffer, _cx| {
                             this.buffers.remove(&weak_buffer);
+                            this.hidden_texts.remove(&weak_buffer.entity_id());
                             this.unregister_buffer(&weak_buffer);
                         }),
                     ],
@@ -979,7 +1072,9 @@ impl Copilot {
                                         registered_buffer.uri.clone(),
                                         registered_buffer.language_id.clone(),
                                         registered_buffer.snapshot_version,
-                                        registered_buffer.snapshot.text(),
+                                        registered_buffer
+                                            .hidden
+                                            .around(&registered_buffer.snapshot.text()),
                                     ),
                                 },
                             )
@@ -1046,8 +1141,9 @@ impl Copilot {
             .unwrap_or(true);
 
         cx.background_spawn(async move {
-            let (version, snapshot) = pending_snapshot.await?;
-            let lsp_position = point_to_lsp(position);
+            let (version, snapshot, hidden) = pending_snapshot.await?;
+            let shift = hidden.shift();
+            let lsp_position = server_point(position, shift);
 
             let nes_fut = if nes_enabled {
                 lsp.request::<NextEditSuggestions>(
@@ -1067,19 +1163,23 @@ impl Copilot {
                             result
                                 .edits
                                 .into_iter()
-                                .map(|completion| {
-                                    let range = range_from_lsp(completion.range);
-                                    let start = snapshot.clip_point_utf16(range.start, Bias::Left);
-                                    let end = snapshot.clip_point_utf16(range.end, Bias::Left);
-                                    CopilotEditPrediction {
+                                .filter_map(|completion| {
+                                    let (range, text) = buffer_edit(
+                                        completion.range,
+                                        completion.text,
+                                        &hidden,
+                                        &snapshot,
+                                    )?;
+                                    Some(CopilotEditPrediction {
                                         buffer: buffer_entity.clone(),
-                                        range: snapshot.anchor_before(start)
-                                            ..snapshot.anchor_after(end),
-                                        text: completion.text,
+                                        range: snapshot.anchor_before(range.start)
+                                            ..snapshot.anchor_after(range.end),
+                                        text,
                                         command: completion.command,
                                         snapshot: snapshot.clone(),
                                         source: CompletionSource::NextEditSuggestion,
-                                    }
+                                        shift,
+                                    })
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1118,19 +1218,23 @@ impl Copilot {
                             result
                                 .items
                                 .into_iter()
-                                .map(|item| {
-                                    let range = range_from_lsp(item.range);
-                                    let start = snapshot.clip_point_utf16(range.start, Bias::Left);
-                                    let end = snapshot.clip_point_utf16(range.end, Bias::Left);
-                                    CopilotEditPrediction {
+                                .filter_map(|item| {
+                                    let (range, text) = buffer_edit(
+                                        item.range,
+                                        item.insert_text,
+                                        &hidden,
+                                        &snapshot,
+                                    )?;
+                                    Some(CopilotEditPrediction {
                                         buffer: buffer_entity.clone(),
-                                        range: snapshot.anchor_before(start)
-                                            ..snapshot.anchor_after(end),
-                                        text: item.insert_text,
+                                        range: snapshot.anchor_before(range.start)
+                                            ..snapshot.anchor_after(range.end),
+                                        text,
                                         command: item.command,
                                         snapshot: snapshot.clone(),
                                         source: CompletionSource::InlineCompletion,
-                                    }
+                                        shift,
+                                    })
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1286,6 +1390,138 @@ impl Copilot {
     }
 }
 
+/// Text the server's copy of a buffer has before and after the buffer's
+/// own, see [`Copilot::set_hidden_text`]. The buffer's text starts on the
+/// last line of `before`, so `before` ends with a newline to give it a line
+/// of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenText {
+    pub before: Arc<str>,
+    pub after: Arc<str>,
+}
+
+impl HiddenText {
+    fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.after.is_empty()
+    }
+
+    fn around(&self, text: &str) -> String {
+        format!("{}{text}{}", self.before, self.after)
+    }
+
+    fn shift(&self) -> Shift {
+        let start = position_after(lsp::Position::new(0, 0), &self.before);
+        Shift {
+            rows: start.line,
+            columns: start.character,
+        }
+    }
+}
+
+/// Where the server's copy has a buffer's first point: after the hidden
+/// text before it, on that text's last line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shift {
+    rows: u32,
+    columns: u32,
+}
+
+/// Where `text` ends when it starts at `start`.
+fn position_after(start: lsp::Position, text: &str) -> lsp::Position {
+    match text.rsplit_once('\n') {
+        Some((_, last_line)) => lsp::Position::new(
+            start.line + text.matches('\n').count() as u32,
+            last_line.encode_utf16().count() as u32,
+        ),
+        None => lsp::Position::new(
+            start.line,
+            start.character + text.encode_utf16().count() as u32,
+        ),
+    }
+}
+
+/// Where a point of a buffer is in the server's copy, which has the
+/// buffer's hidden text around it.
+pub(crate) fn server_point(point: PointUtf16, shift: Shift) -> lsp::Position {
+    let column = if point.row == 0 {
+        point.column + shift.columns
+    } else {
+        point.column
+    };
+    point_to_lsp(PointUtf16::new(point.row + shift.rows, column))
+}
+
+/// The buffer's point at a position of the server's copy; `None` in the
+/// hidden text before the buffer's.
+fn buffer_point(position: lsp::Position, shift: Shift) -> Option<PointUtf16> {
+    let row = position.line.checked_sub(shift.rows)?;
+    let column = if row == 0 {
+        position.character.checked_sub(shift.columns)?
+    } else {
+        position.character
+    };
+    Some(PointUtf16::new(row, column))
+}
+
+/// The part of the buffer a suggestion for the server's copy replaces, and
+/// its text without what it repeats of the hidden text; `None` when it
+/// would change the hidden text.
+fn buffer_edit(
+    range: lsp::Range,
+    mut text: String,
+    hidden: &HiddenText,
+    snapshot: &BufferSnapshot,
+) -> Option<(Range<PointUtf16>, String)> {
+    let shift = hidden.shift();
+    // Copilot replaces whole lines, so a suggestion for the buffer's first
+    // line starts in the line of hidden text it shares.
+    let start = if range.start.line == shift.rows && range.start.character < shift.columns {
+        let repeated =
+            &hidden.before[offset_in(&hidden.before, shift.rows, range.start.character)..];
+        text = text.strip_prefix(repeated)?.to_string();
+        PointUtf16::zero()
+    } else {
+        buffer_point(range.start, shift)?
+    };
+    let buffer_end = snapshot.max_point_utf16();
+    let server_end = server_point(buffer_end, shift);
+    let end = if range.end > server_end {
+        let column = if range.end.line == server_end.line {
+            range.end.character - server_end.character
+        } else {
+            range.end.character
+        };
+        let repeated =
+            &hidden.after[..offset_in(&hidden.after, range.end.line - server_end.line, column)];
+        text = text.strip_suffix(repeated)?.to_string();
+        buffer_end
+    } else {
+        buffer_point(range.end, shift)?
+    };
+    let start = snapshot.clip_point_utf16(Unclipped(start), Bias::Left);
+    let end = snapshot.clip_point_utf16(Unclipped(end), Bias::Left);
+    Some((start..end, text))
+}
+
+/// The byte offset of a row and UTF-16 column of `text`, or its end.
+fn offset_in(text: &str, row: u32, column: u32) -> usize {
+    let mut line_start = 0;
+    for _ in 0..row {
+        match text[line_start..].find('\n') {
+            Some(newline) => line_start += newline + 1,
+            None => return text.len(),
+        }
+    }
+    let mut units = 0;
+    for (offset, character) in text[line_start..].char_indices() {
+        if units >= column as usize || character == '\n' {
+            return line_start + offset;
+        }
+        units += character.len_utf16();
+    }
+    text.len()
+}
+
 fn id_for_language(language: Option<&Arc<Language>>) -> String {
     language
         .map(|language| language.lsp_id())
@@ -1326,6 +1562,11 @@ fn notify_did_change_config_to_server(
         "http": {
             "proxy": copilot_settings.proxy,
             "proxyStrictSSL": !copilot_settings.proxy_no_verify.unwrap_or(false)
+        },
+        // The server only sends telemetry when the level is exactly "all", so
+        // follow Zed's own metrics setting instead of the server default.
+        "telemetry": {
+            "telemetryLevel": if TelemetrySettings::get_global(cx).metrics { "all" } else { "off" }
         },
         "github-enterprise": {
             "uri": copilot_settings.enterprise_uri
@@ -1440,6 +1681,7 @@ mod tests {
             node_runtime: NodeRuntime::unavailable(),
             server: CopilotServer::Disabled,
             buffers: Default::default(),
+            hidden_texts: Default::default(),
             _subscriptions: vec![],
         });
 
@@ -1786,6 +2028,7 @@ mod tests {
             node_runtime: NodeRuntime::unavailable(),
             server: CopilotServer::Disabled,
             buffers: Default::default(),
+            hidden_texts: Default::default(),
             _subscriptions: vec![],
         });
 
@@ -1826,6 +2069,223 @@ mod tests {
                 "Copilot should be starting after disable_ai is set to false"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_buffer_hidden_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, mut lsp) = Copilot::fake(cx);
+        let buffer = cx.new(|cx| Buffer::local("Hello", cx));
+        let uri: lsp::Uri = format!("buffer://{}", buffer.entity_id().as_u64())
+            .parse()
+            .unwrap();
+
+        // The buffer's text starts on the last line of the text before it.
+        copilot.update(cx, |copilot, cx| {
+            copilot.set_hidden_text(
+                &buffer,
+                HiddenText {
+                    before: "## Claude\n\nHi\nmessage = \"\"\"".into(),
+                    after: "\n\"\"\"\n".into(),
+                },
+            );
+            copilot.register_buffer(&buffer, cx);
+        });
+        assert_eq!(
+            lsp.receive_notification::<lsp::notification::DidOpenTextDocument>()
+                .await
+                .text_document
+                .text,
+            "## Claude\n\nHi\nmessage = \"\"\"Hello\n\"\"\"\n"
+        );
+
+        buffer.update(cx, |buffer, cx| buffer.edit([(5..5, " world")], None, cx));
+        assert_eq!(
+            lsp.receive_notification::<lsp::notification::DidChangeTextDocument>()
+                .await,
+            lsp::DidChangeTextDocumentParams {
+                text_document: lsp::VersionedTextDocumentIdentifier::new(uri.clone(), 1),
+                content_changes: vec![lsp::TextDocumentContentChangeEvent {
+                    range: Some(lsp::Range::new(
+                        lsp::Position::new(3, 18),
+                        lsp::Position::new(3, 18),
+                    )),
+                    range_length: None,
+                    text: " world".into(),
+                }],
+            }
+        );
+
+        let hidden = HiddenText {
+            before: "## You\n\nOK\n\nmessage = \"\"\"".into(),
+            after: "\n\"\"\"\nsend(message)\n".into(),
+        };
+        copilot.update(cx, |copilot, _| {
+            copilot.set_hidden_text(&buffer, hidden.clone());
+            // The same text again sends nothing.
+            copilot.set_hidden_text(&buffer, hidden.clone());
+        });
+        assert_eq!(
+            lsp.receive_notification::<lsp::notification::DidChangeTextDocument>()
+                .await,
+            lsp::DidChangeTextDocumentParams {
+                text_document: lsp::VersionedTextDocumentIdentifier::new(uri.clone(), 2),
+                content_changes: vec![
+                    lsp::TextDocumentContentChangeEvent {
+                        range: Some(lsp::Range::new(
+                            lsp::Position::new(3, 24),
+                            lsp::Position::new(5, 0),
+                        )),
+                        range_length: None,
+                        text: hidden.after.to_string(),
+                    },
+                    lsp::TextDocumentContentChangeEvent {
+                        range: Some(lsp::Range::new(
+                            lsp::Position::new(0, 0),
+                            lsp::Position::new(3, 13),
+                        )),
+                        range_length: None,
+                        text: hidden.before.to_string(),
+                    },
+                ],
+            }
+        );
+
+        // Requests point into the buffer's text. Suggestions lose what they
+        // repeat of the hidden text, and those that change it are dropped.
+        lsp.set_request_handler::<request::NextEditSuggestions, _, _>({
+            let uri = uri.clone();
+            move |_, _| {
+                let uri = uri.clone();
+                async move {
+                    Ok(request::NextEditSuggestionsResult {
+                        edits: vec![request::NextEditSuggestion {
+                            text: "Hello".into(),
+                            text_document: lsp::VersionedTextDocumentIdentifier::new(uri, 2),
+                            range: lsp::Range::new(
+                                lsp::Position::new(2, 0),
+                                lsp::Position::new(2, 2),
+                            ),
+                            command: None,
+                        }],
+                    })
+                }
+            }
+        });
+        lsp.set_request_handler::<request::InlineCompletions, _, _>(|params, _| async move {
+            assert_eq!(params.position, lsp::Position::new(4, 24));
+            assert_eq!(params.text_document.version, 2);
+            let item = |insert_text: &str, start: (u32, u32), end: (u32, u32)| {
+                request::InlineCompletionItem {
+                    insert_text: insert_text.into(),
+                    range: lsp::Range::new(
+                        lsp::Position::new(start.0, start.1),
+                        lsp::Position::new(end.0, end.1),
+                    ),
+                    command: None,
+                }
+            };
+            Ok(request::InlineCompletionsResult {
+                items: vec![
+                    item("message = \"\"\"Hello world!", (4, 0), (4, 24)),
+                    item("Hello world!\n\"\"\"", (4, 13), (5, 3)),
+                    item("messages = \"\"\"Hello world!", (4, 0), (4, 24)),
+                    item("Hello world!\nEND", (4, 13), (5, 3)),
+                ],
+            })
+        });
+        let end = buffer.read_with(cx, |buffer, _| buffer.anchor_after(buffer.len()));
+        let predictions = copilot
+            .update(cx, |copilot, cx| copilot.completions(&buffer, end, cx))
+            .await
+            .unwrap();
+        assert_eq!(predictions.len(), 2);
+        for prediction in &predictions {
+            assert_eq!(prediction.text, "Hello world!");
+            assert_eq!(
+                prediction.shift,
+                Shift {
+                    rows: 4,
+                    columns: 13
+                }
+            );
+            assert_eq!(
+                prediction.range.start.to_point_utf16(&prediction.snapshot)
+                    ..prediction.range.end.to_point_utf16(&prediction.snapshot),
+                PointUtf16::new(0, 0)..PointUtf16::new(0, 11)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_buffer_hidden_text_after_language_change(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, mut lsp) = Copilot::fake(cx);
+        let buffer = cx.new(|cx| Buffer::local("Hello", cx));
+
+        // A message box's editor registers its buffer before Markdown loads.
+        copilot.update(cx, |copilot, cx| {
+            copilot.register_buffer(&buffer, cx);
+            copilot.set_hidden_text(
+                &buffer,
+                HiddenText {
+                    before: "## Claude\n\nHi\n".into(),
+                    after: "\nend\n".into(),
+                },
+            );
+        });
+        lsp.receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await;
+        lsp.receive_notification::<lsp::notification::DidChangeTextDocument>()
+            .await;
+
+        let markdown = Arc::new(Language::new(
+            language::LanguageConfig {
+                name: "Markdown".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+        buffer.update(cx, |buffer, cx| buffer.set_language(Some(markdown), cx));
+        lsp.receive_notification::<lsp::notification::DidCloseTextDocument>()
+            .await;
+        let reopened = lsp
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await
+            .text_document;
+        assert_eq!(reopened.language_id, "markdown");
+        assert_eq!(reopened.text, "## Claude\n\nHi\nHello\nend\n");
+    }
+
+    #[gpui::test]
+    async fn test_focus_notifications_from_every_watched_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, mut lsp) = Copilot::fake(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/one"), json!({ "a.txt": "" })).await;
+        fs.insert_tree(path!("/two"), json!({ "b.txt": "" })).await;
+        let project_one = Project::test(fs.clone(), [path!("/one").as_ref()], cx).await;
+        let project_two = Project::test(fs, [path!("/two").as_ref()], cx).await;
+        let _subscriptions = copilot.update(cx, |copilot, cx| {
+            [
+                copilot.watch_project(&project_one, cx),
+                copilot.watch_project(&project_two, cx),
+            ]
+        });
+
+        for (project, file) in [
+            (&project_one, path!("/one/a.txt")),
+            (&project_two, path!("/two/b.txt")),
+        ] {
+            project.update(cx, |project, cx| {
+                let path = project.find_project_path(file, cx).unwrap();
+                project.set_active_path(Some(path), cx);
+            });
+            assert_eq!(
+                lsp.receive_notification::<DidFocus>().await.uri,
+                Some(lsp::Uri::from_file_path(file).unwrap())
+            );
+        }
     }
 
     fn init_test(cx: &mut TestAppContext) {

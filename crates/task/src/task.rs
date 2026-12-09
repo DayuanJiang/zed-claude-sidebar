@@ -77,6 +77,15 @@ pub struct SpawnInTerminal {
     pub show_rerun: bool,
     /// Which edited buffers to save before running the task.
     pub save: SaveStrategy,
+    /// Whether the terminal's PTY has Zed's stand-in size until Zed draws
+    /// it, for a program that takes a terminal without a size for one of
+    /// another size: a Windows host over SSH makes one of 0 by 0 120 by 30.
+    /// Otherwise the PTY has no size until then (0 by 0).
+    pub sized_before_drawn: bool,
+    /// Whether the task runs as it is in a folder with an active Python
+    /// environment, where Zed otherwise runs it through an interactive
+    /// shell that activates the environment first.
+    pub without_python_activation: bool,
 }
 
 impl SpawnInTerminal {

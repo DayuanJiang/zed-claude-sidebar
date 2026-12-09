@@ -6,15 +6,16 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use fs::{Fs, RemoveOptions};
 use futures::StreamExt;
 use gpui::{
-    AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    TaskExt,
+    AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, SharedString,
+    Subscription, Task, TaskExt,
 };
 use http_client::{HttpClient, github::AssetKind};
 use node_runtime::NodeRuntime;
+use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use remote::RemoteClient;
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
@@ -150,6 +151,9 @@ enum AgentServerStoreState {
         downstream_client: Option<(u64, AnyProtoClient)>,
         settings: Option<AllAgentServersSettings>,
         http_client: Arc<dyn HttpClient>,
+        /// The registry agents whose command a project asked for, see
+        /// `handle_get_agent_server_command`.
+        registry_agents_asked_for: HashSet<AgentId>,
         _subscriptions: Vec<Subscription>,
     },
     Remote {
@@ -191,6 +195,12 @@ pub struct AgentServerStore {
 pub struct AgentServersUpdated;
 
 impl EventEmitter<AgentServersUpdated> for AgentServerStore {}
+
+/// How long a project that asks for a registry agent's command waits for
+/// the registry to load again, see `handle_get_agent_server_command`. The
+/// devbox loads it in 0.2 to 0.5 s (2026-11-19), and a host that can't
+/// reach it still answers with the version it has.
+const REGISTRY_REFRESH_WAIT: Duration = Duration::from_secs(5);
 
 static EXTENSION_TO_REGISTRY_IDS: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| {
@@ -518,6 +528,7 @@ impl AgentServerStore {
                 http_client,
                 downstream_client: None,
                 settings: None,
+                registry_agents_asked_for: HashSet::default(),
                 _subscriptions: subscriptions,
             },
             external_agents: HashMap::default(),
@@ -615,6 +626,64 @@ impl AgentServerStore {
         envelope: TypedEnvelope<proto::GetAgentServerCommand>,
         mut cx: AsyncApp,
     ) -> Result<proto::AgentServerCommand> {
+        // A server otherwise keeps the version of the day it started:
+        // nothing else here looks at the registry again, as the
+        // client's own check on connecting does for local projects.
+        // Servers of several projects on one host then want
+        // different versions of the same agent for weeks.
+        let registry_refresh = this.update(&mut cx, |this, cx| {
+            let asks_for_registry_agent = this
+                .external_agents
+                .get(&*envelope.payload.name)
+                .is_some_and(|entry| entry.source == ExternalAgentSource::Registry);
+            let AgentServerStoreState::Local {
+                registry_agents_asked_for,
+                ..
+            } = &mut this.state
+            else {
+                return None;
+            };
+            let registry =
+                AgentRegistryStore::try_global(cx).filter(|_| asks_for_registry_agent)?;
+            // Until its first answer for an agent this server holds no
+            // version of it, and the other servers on the host remove a
+            // version nobody holds once they have a newer one. So the first
+            // answer waits for a load of the registry, however new the last
+            // one is: a server loads the registry as it starts, and one
+            // that started 20 minutes before a release and was first asked
+            // within the hour answered with the version from before, and
+            // downloaded it again (461 MB for Claude's adapter) after the
+            // others had removed it. Read in the code on 2026-11-19, not
+            // seen on the devbox.
+            let first_request =
+                registry_agents_asked_for.insert(AgentId::new(envelope.payload.name.clone()));
+            registry.update(cx, |registry, cx| {
+                if first_request {
+                    registry.refresh(cx);
+                } else {
+                    registry.refresh_if_stale(cx);
+                }
+                registry.pending_refresh()
+            })
+        });
+        // The answer waits for the registry, so that it names the version
+        // the registry has now. Answered at once, the request that found the
+        // registry stale got the version from before: the adapter started
+        // in it and again in the new one a moment later, and a server that
+        // held no version yet, as one whose project wasn't asked for its
+        // sessions while nobody used the Mac, downloaded the old version
+        // (461 MB for Claude's adapter) when the other servers on the host
+        // had already removed it.
+        if let Some(registry_refresh) = registry_refresh
+            && registry_refresh
+                .with_timeout(REGISTRY_REFRESH_WAIT, cx.background_executor())
+                .await
+                .is_err()
+        {
+            log::warn!(
+                "the agent registry didn't load within {REGISTRY_REFRESH_WAIT:?}, answering with the version from before"
+            );
+        }
         let command = this
             .update(&mut cx, |this, cx| {
                 let AgentServerStoreState::Local {
@@ -1052,6 +1121,73 @@ fn versioned_archive_cache_dir(
 // so we only ever remove directories that we created ourselves.
 const VERSIONED_ARCHIVE_CACHE_DIR_PREFIX: &str = "v_";
 
+/// The version of each installation directory's agent that this process
+/// handed out last, as a shared lock on that version's lock file.
+///
+/// Several Zed processes use the same installation directory: each project
+/// on an SSH host has a server of its own, and each knows the registry as it
+/// last loaded it, so for a while after a release they want different
+/// versions. A process that removed every version but its own took away the
+/// one another server's agent ran from, which installed it again and removed
+/// the first one's. The locks tell which versions are still wanted, and the
+/// operating system drops them when the process ends.
+static VERSIONS_IN_USE: LazyLock<Mutex<HashMap<PathBuf, std::fs::File>>> =
+    LazyLock::new(Default::default);
+
+fn version_lock_path(version_dir: &Path) -> PathBuf {
+    let mut path = version_dir.as_os_str().to_owned();
+    path.push(".lock");
+    PathBuf::from(path)
+}
+
+/// Waits for the installation directory's lock and notes `version_dir` as the
+/// version this process uses. The caller keeps the returned lock while it
+/// installs the version and removes others, so that of several processes
+/// that miss a version one downloads it and the rest find it there, and no
+/// version is removed while someone is about to use it.
+async fn lock_installation_dir(
+    installation_dir: &Path,
+    version_dir: &Path,
+) -> Result<std::fs::File> {
+    let installation_dir = installation_dir.to_path_buf();
+    let version_lock_path = version_lock_path(version_dir);
+    smol::unblock(move || {
+        let open_lock = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("opening {path:?}"))
+        };
+        let installation_lock = open_lock(&installation_dir.join(".lock"))?;
+        installation_lock
+            .lock()
+            .with_context(|| format!("locking {installation_dir:?}"))?;
+        let version_lock = open_lock(&version_lock_path)?;
+        version_lock
+            .try_lock_shared()
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("locking {version_lock_path:?}"))?;
+        VERSIONS_IN_USE
+            .lock()
+            .insert(installation_dir, version_lock);
+        Ok(installation_lock)
+    })
+    .await
+}
+
+/// Whether a process holds the version, see [`VERSIONS_IN_USE`]. A version
+/// without a lock file is held by nobody.
+fn version_is_in_use(version_dir: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(version_lock_path(version_dir))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Call with the installation directory's lock held, see
+/// [`lock_installation_dir`].
 async fn remove_stale_versioned_archive_cache_dirs(
     fs: Arc<dyn Fs>,
     base_dir: &Path,
@@ -1099,6 +1235,9 @@ async fn remove_stale_versioned_archive_cache_dirs(
         if !current_mtime.bad_is_greater_than(entry_metadata.mtime) {
             continue;
         }
+        if version_is_in_use(&entry) {
+            continue;
+        }
 
         fs.remove_dir(
             &entry,
@@ -1109,6 +1248,16 @@ async fn remove_stale_versioned_archive_cache_dirs(
         )
         .await
         .with_context(|| format!("removing stale archive cache directory {entry:?}"))?;
+        let lock_path = version_lock_path(&entry);
+        fs.remove_file(
+            &lock_path,
+            RemoveOptions {
+                recursive: false,
+                ignore_if_not_exists: true,
+            },
+        )
+        .await
+        .with_context(|| format!("removing {lock_path:?}"))?;
     }
 
     Ok(())
@@ -1218,6 +1367,10 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 target_config.sha256.as_deref(),
             );
 
+            // Without the lock, as on a file system that has none, this goes
+            // on as it did before there was one.
+            let installation_lock = lock_installation_dir(&dir, &version_dir).await.log_err();
+
             if !fs.is_dir(&version_dir).await {
                 let mut loading_status_tx = loading_status_tx;
                 if let Some(tx) = loading_status_tx.as_mut() {
@@ -1309,6 +1462,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                     remove_stale_versioned_archive_cache_dirs(fs, &dir, &version_dir)
                         .await
                         .log_err();
+                    drop(installation_lock);
                 }
             })
             .detach();
@@ -1685,6 +1839,7 @@ mod tests {
         AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
     };
     use crate::worktree_store::{WorktreeIdCounter, WorktreeStore};
+    use futures::FutureExt as _;
     use gpui::TestAppContext;
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
@@ -2185,6 +2340,115 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_remove_stale_versioned_archive_cache_dirs_keeps_versions_in_use(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.executor());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_dir = temp_dir.path();
+
+        // Two versions from before the current one. Another server on the
+        // host still starts its agent from the first, which its lock says.
+        let installed_before = std::time::SystemTime::now() - Duration::from_secs(60);
+        let [held_version_dir, unused_version_dir] = ["v_held", "v_unused"].map(|name| {
+            let version_dir = base_dir.join(name);
+            std::fs::create_dir(&version_dir).unwrap();
+            std::fs::File::create(version_lock_path(&version_dir)).unwrap();
+            std::fs::File::open(&version_dir)
+                .unwrap()
+                .set_modified(installed_before)
+                .unwrap();
+            version_dir
+        });
+        let other_server = std::fs::File::open(version_lock_path(&held_version_dir)).unwrap();
+        other_server.lock_shared().unwrap();
+        let current_version_dir = base_dir.join("v_current");
+        std::fs::create_dir(&current_version_dir).unwrap();
+
+        remove_stale_versioned_archive_cache_dirs(fs.clone(), base_dir, &current_version_dir)
+            .await
+            .unwrap();
+        assert!(held_version_dir.exists());
+        assert!(version_lock_path(&held_version_dir).exists());
+        assert!(!unused_version_dir.exists());
+        assert!(!version_lock_path(&unused_version_dir).exists());
+
+        // That server has ended, or has gone on to the current version.
+        drop(other_server);
+        remove_stale_versioned_archive_cache_dirs(fs, base_dir, &current_version_dir)
+            .await
+            .unwrap();
+        assert!(!held_version_dir.exists());
+        assert!(!version_lock_path(&held_version_dir).exists());
+        assert!(current_version_dir.exists());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_archive_installs_once_for_several_servers(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let installation_dir = temp_dir.path().join("agent");
+
+        // For each download, whether another server that asked for the agent
+        // meanwhile would have to wait: it couldn't take the directory's lock.
+        let downloads = Arc::new(Mutex::new(Vec::new()));
+        let http_client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let downloads = downloads.clone();
+            let lock_path = installation_dir.join(".lock");
+            move |_| {
+                let locked = std::fs::File::open(&lock_path).is_ok_and(|lock| {
+                    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+                });
+                downloads.lock().push(locked);
+                async move {
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(b"agent".to_vec()))?)
+                }
+            }
+        });
+
+        let mut first_server =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client.clone(), None);
+        let mut second_server =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client.clone(), None);
+        let first_command = cx.update(|cx| {
+            first_server.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+        });
+        let second_command = cx.update(|cx| {
+            second_server.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+        });
+        let (first_command, second_command) = futures::join!(first_command, second_command);
+        let version_dir =
+            versioned_archive_cache_dir(&installation_dir, Some("1.0.0"), TEST_ARCHIVE_URL, None);
+        assert_eq!(first_command.unwrap().path, version_dir.join("agent"));
+        assert_eq!(second_command.unwrap().path, version_dir.join("agent"));
+        assert_eq!(*downloads.lock(), vec![true]);
+        assert!(version_is_in_use(&version_dir));
+
+        // This process holds the version it handed out last.
+        let mut updated_server =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client, None);
+        updated_server.version = "2.0.0".into();
+        let updated_command = cx.update(|cx| {
+            updated_server.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+        });
+        let updated_version_dir =
+            versioned_archive_cache_dir(&installation_dir, Some("2.0.0"), TEST_ARCHIVE_URL, None);
+        assert_eq!(
+            updated_command.await.unwrap().path,
+            updated_version_dir.join("agent")
+        );
+        assert_eq!(*downloads.lock(), vec![true, true]);
+        assert!(version_is_in_use(&updated_version_dir));
+        assert!(!version_is_in_use(&version_dir));
+    }
+
     #[gpui::test]
     fn test_version_change_sends_notification(cx: &mut TestAppContext) {
         init_test_settings(cx);
@@ -2337,5 +2601,197 @@ mod tests {
                 "agent-b tx should have been transferred"
             );
         });
+    }
+
+    /// The request that finds the registry more than an hour old is answered
+    /// with the version the registry has now: answered with the one from
+    /// before, a server that held no version yet downloaded the old one
+    /// again, and the adapter started twice.
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn test_get_agent_server_command_refreshes_a_stale_registry(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let registry = init_registry(cx, vec![make_npx_agent("test-agent", "1.0.0")]);
+        set_registry_settings(cx, &["test-agent"]);
+        let store = create_agent_server_store(cx);
+        cx.run_until_parked();
+        // With a client to tell, the request leaves the agent it answers
+        // from a way to say that a newer version came.
+        store.update(cx, |store, cx| {
+            store.shared(0, AnyProtoClient::new(rpc::NoopProtoClient::new()), cx)
+        });
+        let answered_version = |cx: &mut TestAppContext| {
+            store.update(cx, |store, _| {
+                store.external_agents.iter_mut().find_map(|(_, entry)| {
+                    entry.server.take_new_version_available_tx()?;
+                    entry.server.version().map(|version| version.to_string())
+                })
+            })
+        };
+        let envelope = || TypedEnvelope {
+            sender_id: proto::PeerId { owner_id: 0, id: 0 },
+            original_sender_id: None,
+            message_id: 0,
+            payload: proto::GetAgentServerCommand {
+                project_id: 0,
+                name: "test-agent".to_string(),
+                root_dir: None,
+            },
+            received_at: std::time::Instant::now(),
+        };
+        let registry_with = |version: &str| {
+            let agent = serde_json::json!({
+                "id": "test-agent",
+                "name": "test-agent",
+                "version": version,
+                "description": "",
+                "distribution": {"npx": {"package": "test-agent"}},
+            });
+            serde_json::to_vec(&serde_json::json!({"version": "1", "agents": [agent]})).unwrap()
+        };
+
+        // A registry that wasn't fetched for longer than the hour between two
+        // fetches, as in a server that has run for a day.
+        registry.update(cx, |registry, _| {
+            registry.make_stale(static_http_client(registry_with("2.0.0")))
+        });
+        // Each poll goes only as far as asking the agent for its command,
+        // which would run npm.
+        let mut command = Box::pin(AgentServerStore::handle_get_agent_server_command(
+            store.clone(),
+            envelope(),
+            cx.to_async(),
+        ));
+        assert!((&mut command).now_or_never().is_none());
+        assert!(registry.read_with(cx, |registry, _| registry.is_fetching()));
+        assert_eq!(
+            answered_version(cx),
+            None,
+            "the answer waits for the registry"
+        );
+        cx.run_until_parked();
+        assert!((&mut command).now_or_never().is_none());
+        assert_eq!(answered_version(cx).as_deref(), Some("2.0.0"));
+        drop(command);
+
+        // A registry that doesn't come: the answer has the version from
+        // before.
+        registry.update(cx, |registry, _| {
+            registry.make_stale(FakeHttpClient::create(|_| async {
+                futures::future::pending::<Result<Response<AsyncBody>>>().await
+            }))
+        });
+        let mut command = Box::pin(AgentServerStore::handle_get_agent_server_command(
+            store.clone(),
+            envelope(),
+            cx.to_async(),
+        ));
+        assert!((&mut command).now_or_never().is_none());
+        cx.executor()
+            .advance_clock(REGISTRY_REFRESH_WAIT - Duration::from_millis(100));
+        assert!((&mut command).now_or_never().is_none());
+        assert_eq!(answered_version(cx), None);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert!((&mut command).now_or_never().is_none());
+        assert_eq!(answered_version(cx).as_deref(), Some("2.0.0"));
+    }
+
+    /// A server's first answer for a registry agent has the version the
+    /// registry has now, also within the hour after the server loaded the
+    /// registry, as it does when it starts: it holds no version until then,
+    /// and one released since has the other servers on the host remove the
+    /// version from before, which this server would download again.
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn test_get_agent_server_command_refreshes_the_registry_for_a_first_request(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_settings(cx);
+        let registry = init_registry(cx, vec![make_npx_agent("test-agent", "1.0.0")]);
+        set_registry_settings(cx, &["test-agent"]);
+        let store = create_agent_server_store(cx);
+        cx.run_until_parked();
+        store.update(cx, |store, cx| {
+            store.shared(0, AnyProtoClient::new(rpc::NoopProtoClient::new()), cx)
+        });
+        let answered_version = |cx: &mut TestAppContext| {
+            store.update(cx, |store, _| {
+                store.external_agents.iter_mut().find_map(|(_, entry)| {
+                    entry.server.take_new_version_available_tx()?;
+                    entry.server.version().map(|version| version.to_string())
+                })
+            })
+        };
+        let envelope = || TypedEnvelope {
+            sender_id: proto::PeerId { owner_id: 0, id: 0 },
+            original_sender_id: None,
+            message_id: 0,
+            payload: proto::GetAgentServerCommand {
+                project_id: 0,
+                name: "test-agent".to_string(),
+                root_dir: None,
+            },
+            received_at: std::time::Instant::now(),
+        };
+        let released = Arc::new(Mutex::new("1.0.0"));
+        let http_client = FakeHttpClient::create({
+            let released = released.clone();
+            move |_| {
+                let agent = serde_json::json!({
+                    "id": "test-agent",
+                    "name": "test-agent",
+                    "version": *released.lock(),
+                    "description": "",
+                    "distribution": {"npx": {"package": "test-agent"}},
+                });
+                let body =
+                    serde_json::to_vec(&serde_json::json!({"version": "1", "agents": [agent]}));
+                async move {
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(body?))?)
+                }
+            }
+        });
+
+        // The server loads the registry as it starts, and a version is
+        // released after that.
+        registry.update(cx, |registry, cx| {
+            registry.make_stale(http_client);
+            registry.refresh(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            registry.read_with(cx, |registry, _| registry.agents()[0].version().to_string()),
+            "1.0.0"
+        );
+        *released.lock() = "2.0.0";
+
+        // Each poll goes only as far as asking the agent for its command,
+        // which would run npm.
+        let mut command = Box::pin(AgentServerStore::handle_get_agent_server_command(
+            store.clone(),
+            envelope(),
+            cx.to_async(),
+        ));
+        assert!((&mut command).now_or_never().is_none());
+        assert!(registry.read_with(cx, |registry, _| registry.is_fetching()));
+        assert_eq!(answered_version(cx), None);
+        cx.run_until_parked();
+        assert!((&mut command).now_or_never().is_none());
+        assert_eq!(answered_version(cx).as_deref(), Some("2.0.0"));
+        drop(command);
+
+        // The server holds that version now: within the hour its next
+        // answers come at once, from the registry it has.
+        *released.lock() = "3.0.0";
+        let mut command = Box::pin(AgentServerStore::handle_get_agent_server_command(
+            store.clone(),
+            envelope(),
+            cx.to_async(),
+        ));
+        assert!((&mut command).now_or_never().is_none());
+        assert!(!registry.read_with(cx, |registry, _| registry.is_fetching()));
+        assert_eq!(answered_version(cx).as_deref(), Some("2.0.0"));
     }
 }

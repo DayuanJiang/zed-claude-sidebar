@@ -645,6 +645,8 @@
       // "ctrl-alt-o": ["projects::OpenRecent", { "create_new_window": true }],
       "f11": "zed::ToggleFullScreen",
       "ctrl-r": "projects::OpenRecent",
+      // macOS has cmd-alt-shift-o; "ctrl-shift-alt-o" opens a remote project here.
+      "ctrl-alt-shift-k": "claude_sidebar::OpenSearch",
       // Change to open path modal for existing remote connection by setting the parameter
       // "ctrl-shift-alt-o": ["projects::OpenRemote", { "from_existing_connection": true }],
       "ctrl-shift-alt-o": ["projects::OpenRemote", { "from_existing_connection": false }],
@@ -937,6 +939,71 @@
       "ctrl-shift-f8": "editor::GoToPreviousHunk",
       "ctrl-enter": "assistant::InlineAssist",
       "ctrl-shift-;": "editor::ToggleInlayHints",
+    },
+  },
+  {
+    "context": "TerminalInputBox > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "terminal::SendInput",
+      "shift-enter": "editor::Newline",
+      "ctrl-g": "terminal::ToggleInputFocus",
+    },
+  },
+  {
+    "context": "ClaudeInputBox > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "agent::Chat",
+      "shift-enter": "editor::Newline",
+      "ctrl-shift-enter": "agent::SendImmediately",
+      "shift-tab": "claude_sidebar::CycleMode",
+      "ctrl-g": "terminal::ToggleInputFocus",
+      // Claude's own keys, where Zed has none of its own for them, see
+      // "Keys" in crates/claude_sidebar/DESIGN.md.
+      "alt-p": "claude_sidebar::PickModel",
+      "alt-o": "claude_sidebar::ToggleFastMode",
+      "alt-m": "claude_sidebar::CycleMode",
+    },
+  },
+  {
+    // The box shows the first line of a suggestion only; Tab takes that one.
+    "context": "ClaudeInputBox > Editor && edit_prediction && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "editor::AcceptNextLineEditPrediction",
+    },
+  },
+  {
+    "context": "(ClaudeInputBox && history) > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "up": "claude_sidebar::PreviousMessage",
+      "down": "claude_sidebar::NextMessage",
+      "ctrl-b": "claude_sidebar::RunInBackground",
+    },
+  },
+  {
+    "context": "(ClaudeInputBox && empty) > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      // With nothing to send right away, what Claude queued goes right away.
+      "ctrl-shift-enter": "claude_sidebar::SendQueuedNow",
+    },
+  },
+  {
+    // Claude's screen says "ctrl+b to run in background".
+    "context": "(ClaudeInputBox && background) > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-b": "claude_sidebar::RunInBackground",
+    },
+  },
+  {
+    "context": "Terminal && input_box",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-g": "terminal::ToggleInputFocus",
     },
   },
   {

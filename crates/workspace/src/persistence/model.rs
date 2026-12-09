@@ -68,6 +68,11 @@ pub struct SerializedProjectGroup {
     pub(crate) location: SerializedWorkspaceLocation,
     #[serde(default = "default_expanded")]
     pub expanded: bool,
+    /// The saved workspace of the group's project in this window, which it
+    /// gets back when you switch to it after a restart: two windows can
+    /// have the same folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
 }
 
 fn default_expanded() -> bool {
@@ -83,6 +88,7 @@ impl SerializedProjectGroup {
                 None => SerializedWorkspaceLocation::Local,
             },
             expanded,
+            workspace_id: None,
         }
     }
 
@@ -390,8 +396,14 @@ impl SerializedPane {
             items.push(item_handle.clone());
 
             if let Some(item_handle) = item_handle {
+                // A project that loads behind the one in front leaves the
+                // keys where you type: its items aren't drawn, and the keys
+                // would go nowhere.
+                let shown = workspace
+                    .read_with(cx, |workspace, _| workspace.owns_window_chrome())
+                    .unwrap_or(false);
                 pane.update_in(cx, |pane, window, cx| {
-                    pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                    pane.add_item(item_handle.clone(), true, shown, None, window, cx);
                 })?;
             }
         }

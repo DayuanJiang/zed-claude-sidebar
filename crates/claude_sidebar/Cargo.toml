@@ -1,0 +1,84 @@
+[package]
+name = "claude_sidebar"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/claude_sidebar.rs"
+doctest = false
+
+[dependencies]
+acp_thread.workspace = true
+agent-client-protocol.workspace = true
+agent_servers.workspace = true
+agent_settings.workspace = true
+agent_ui.workspace = true
+anyhow.workspace = true
+audio.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+claude_index.workspace = true
+claude_sessions.workspace = true
+collections.workspace = true
+copilot.workspace = true
+db.workspace = true
+editor.workspace = true
+futures.workspace = true
+gpui.workspace = true
+log.workspace = true
+menu.workspace = true
+parking_lot.workspace = true
+paths.workspace = true
+sha2.workspace = true
+project.workspace = true
+pulldown-cmark.workspace = true
+recent_projects.workspace = true
+release_channel.workspace = true
+remote.workspace = true
+remote_connection.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+settings.workspace = true
+smol.workspace = true
+task.workspace = true
+terminal.workspace = true
+terminal_view.workspace = true
+theme.workspace = true
+theme_settings.workspace = true
+ui.workspace = true
+unicode-width.workspace = true
+util.workspace = true
+uuid.workspace = true
+workspace.workspace = true
+zed_actions.workspace = true
+
+[dev-dependencies]
+client = { workspace = true, features = ["test-support"] }
+clock = { workspace = true, features = ["test-support"] }
+ctor.workspace = true
+editor = { workspace = true, features = ["test-support"] }
+extension.workspace = true
+fs = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }
+language = { workspace = true, features = ["test-support"] }
+libc.workspace = true
+node_runtime = { workspace = true, features = ["test-support"] }
+project = { workspace = true, features = ["test-support"] }
+recent_projects = { workspace = true, features = ["test-support"] }
+remote = { workspace = true, features = ["test-support"] }
+remote_connection = { workspace = true, features = ["test-support"] }
+remote_server = { workspace = true, features = ["test-support"] }
+semver.workspace = true
+settings = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+terminal = { workspace = true, features = ["test-support"] }
+terminal_view = { workspace = true, features = ["test-support"] }
+util = { workspace = true, features = ["test-support"] }
+workspace = { workspace = true, features = ["test-support"] }

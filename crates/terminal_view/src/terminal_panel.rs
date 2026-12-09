@@ -52,6 +52,37 @@ actions!(
     ]
 );
 
+/// What starts a shell for a project's terminal panel in place of the panel:
+/// the Claude sidebar, so that the shell has a row there like the terminals
+/// its own button starts. It gets the panel's workspace, and whether the
+/// shell was asked for (`workspace::NewTerminal`) rather than wanted by a
+/// panel that opened empty. `false` leaves the shell to the panel.
+pub type ShellStarter =
+    std::rc::Rc<dyn Fn(&mut Workspace, bool, &mut Window, &mut Context<Workspace>) -> bool>;
+
+struct GlobalShellStarter(ShellStarter);
+
+impl gpui::Global for GlobalShellStarter {}
+
+pub fn set_shell_starter(starter: ShellStarter, cx: &mut App) {
+    cx.set_global(GlobalShellStarter(starter));
+}
+
+fn shell_started_elsewhere(
+    workspace: &mut Workspace,
+    asked: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let Some(starter) = cx
+        .try_global::<GlobalShellStarter>()
+        .map(|starter| starter.0.clone())
+    else {
+        return false;
+    };
+    starter(workspace, asked, window, cx)
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
@@ -291,6 +322,9 @@ impl TerminalPanel {
         }
         cx.notify();
         if self.active && self.has_no_terminals(cx) {
+            if self.default_shell_started_elsewhere(window, cx) {
+                return None;
+            }
             let working_directory = self
                 .workspace
                 .update(cx, |workspace, cx| default_working_directory(workspace, cx))
@@ -333,26 +367,33 @@ impl TerminalPanel {
                 .log_err()
                 .flatten()
         {
-            let started_at = std::time::Instant::now();
-            let deserialized = workspace
-                .update_in(cx, |workspace, window, cx| {
-                    deserialize_terminal_panel(
-                        workspace.weak_handle(),
-                        workspace.project().clone(),
-                        database_id,
-                        serialized_panel,
-                        terminal_panel.clone(),
-                        window,
-                        cx,
-                    )
-                })?
-                .await;
-            if let Some(restored_terminals) = deserialized.log_err() {
-                restored = restored_terminals > 0;
-                log::debug!(
-                    "terminal panel: restored {restored_terminals} serialized terminal(s) in {:?}",
-                    started_at.elapsed()
-                );
+            // A panel saved without a tab has nothing to bring back, and the
+            // shell its blank pane would get is the starter's to give once
+            // the panel is restored (`finish_restoration`).
+            let leaves_shell_to_starter = serialized_panel.has_no_tabs()
+                && cx.update(|_, cx| cx.has_global::<GlobalShellStarter>())?;
+            if !leaves_shell_to_starter {
+                let started_at = std::time::Instant::now();
+                let deserialized = workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        deserialize_terminal_panel(
+                            workspace.weak_handle(),
+                            workspace.project().clone(),
+                            database_id,
+                            serialized_panel,
+                            terminal_panel.clone(),
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await;
+                if let Some(restored_terminals) = deserialized.log_err() {
+                    restored = restored_terminals > 0;
+                    log::debug!(
+                        "terminal panel: restored {restored_terminals} serialized terminal(s) in {:?}",
+                        started_at.elapsed()
+                    );
+                }
             }
         }
 
@@ -764,6 +805,10 @@ impl TerminalPanel {
             return;
         };
 
+        if !action.local && shell_started_elsewhere(workspace, true, window, cx) {
+            return;
+        }
+
         terminal_panel
             .update(cx, |this, cx| {
                 this.add_terminal_shell(
@@ -775,6 +820,20 @@ impl TerminalPanel {
                 )
             })
             .detach_and_log_err(cx);
+    }
+
+    /// Whether the shell this panel wants, as it opened without a terminal,
+    /// was started for it ([`ShellStarter`]).
+    fn default_shell_started_elsewhere(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                shell_started_elsewhere(workspace, false, window, cx)
+            })
+            .unwrap_or(false)
     }
 
     fn terminals_for_task(
@@ -885,6 +944,20 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        self.add_terminal_task_with(task, reveal_strategy, |_, _| {}, window, cx)
+    }
+
+    /// [`Self::add_terminal_task`], with `on_terminal` called for the new
+    /// terminal before its tab is added, so before a frame can draw it: for
+    /// what must be in place by then, as [`Terminal::hold_size`].
+    pub fn add_terminal_task_with(
+        &mut self,
+        task: SpawnInTerminal,
+        reveal_strategy: RevealStrategy,
+        on_terminal: impl FnOnce(&mut Terminal, &mut Context<Terminal>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
@@ -894,6 +967,7 @@ impl TerminalPanel {
             let terminal = project
                 .update(cx, |project, cx| project.create_terminal_task(task, cx))
                 .await?;
+            terminal.update(cx, on_terminal);
             let pane = terminal_panel
                 .read_with(cx, |terminal_panel, _| terminal_panel.active_pane.clone())?;
             workspace.update_in(cx, |workspace, window, cx| {
@@ -929,11 +1003,36 @@ impl TerminalPanel {
         })
     }
 
-    fn add_terminal_shell(
+    pub fn add_terminal_shell(
         &mut self,
         force_local: bool,
         cwd: Option<PathBuf>,
         reveal_strategy: RevealStrategy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        self.add_terminal_shell_with(
+            force_local,
+            cwd,
+            true,
+            reveal_strategy,
+            |_, _| {},
+            window,
+            cx,
+        )
+    }
+
+    /// [`Self::add_terminal_shell`], with `on_terminal` called for the new
+    /// terminal before its tab is added, as [`Self::add_terminal_task_with`].
+    /// Without `python_activation` the shell doesn't activate the Python
+    /// environment of its folder.
+    pub fn add_terminal_shell_with(
+        &mut self,
+        force_local: bool,
+        cwd: Option<PathBuf>,
+        python_activation: bool,
+        reveal_strategy: RevealStrategy,
+        on_terminal: impl FnOnce(&mut Terminal, &mut Context<Terminal>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
@@ -947,12 +1046,21 @@ impl TerminalPanel {
                 project
                     .update(cx, |project, cx| project.create_local_terminal(cx))
                     .await
-            } else {
+            } else if python_activation {
                 project
                     .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
                     .await
+            } else {
+                project
+                    .update(cx, |project, cx| {
+                        project.create_terminal_shell_without_python_activation(cwd, cx)
+                    })
+                    .await
             };
 
+            if let Ok(terminal) = &terminal {
+                terminal.update(cx, on_terminal);
+            }
             let pane = terminal_panel
                 .read_with(cx, |terminal_panel, _| terminal_panel.active_pane.clone())?;
             match terminal {
@@ -1207,6 +1315,12 @@ impl TerminalPanel {
     }
 
     /// Returns all panes in the terminal panel.
+    /// Whether the tabs saved last time are still being brought back. A tab
+    /// added meanwhile goes to a pane of its own beside them.
+    pub fn is_restoring(&self) -> bool {
+        self.restoring
+    }
+
     pub fn panes(&self) -> Vec<&Entity<Pane>> {
         self.center.panes()
     }
@@ -1749,6 +1863,9 @@ impl Panel for TerminalPanel {
             return;
         }
         cx.defer_in(window, |this, window, cx| {
+            if this.default_shell_started_elsewhere(window, cx) {
+                return;
+            }
             let Ok(kind) = this
                 .workspace
                 .update(cx, |workspace, cx| default_working_directory(workspace, cx))
@@ -2682,6 +2799,42 @@ mod tests {
                 "with no modal open, a new panel terminal should take focus"
             );
         });
+    }
+
+    /// `on_terminal` runs before the shell's tab is added, so what it sets
+    /// up, as a held size, is in place before a frame can draw the tab.
+    #[gpui::test]
+    async fn test_a_shell_is_set_up_before_its_tab_is_added(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        let tabs_then = std::rc::Rc::new(std::cell::Cell::new(None));
+        terminal_panel
+            .update_in(cx, |terminal_panel, window, cx| {
+                let pane = terminal_panel.active_pane.clone();
+                let tabs_then = tabs_then.clone();
+                terminal_panel.add_terminal_shell_with(
+                    false,
+                    None,
+                    true,
+                    RevealStrategy::Never,
+                    move |_, cx| tabs_then.set(Some(pane.read(cx).items_len())),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("Failed to spawn a panel terminal");
+        cx.run_until_parked();
+
+        assert_eq!(tabs_then.get(), Some(0));
+        let tabs = terminal_panel.read_with(cx, |terminal_panel, cx| {
+            terminal_panel.active_pane.read(cx).items_len()
+        });
+        assert_eq!(tabs, 1);
     }
 
     #[gpui::test]

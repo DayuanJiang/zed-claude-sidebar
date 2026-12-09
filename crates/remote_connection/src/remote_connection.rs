@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use askpass::EncryptedPassword;
@@ -33,6 +37,44 @@ pub struct RemoteConnectionPrompt {
     editor: Arc<dyn ErasedEditor>,
     is_password_prompt: bool,
     is_masked: bool,
+    prompted: bool,
+    /// When an answer last went, see `holds_the_keys`.
+    answered_at: Option<Instant>,
+    /// Keeps the keys in the answer while it is for a running connection,
+    /// see `holds_the_keys`.
+    focus_guard: Option<gpui::Subscription>,
+    /// Whether it joined `AskedPrompts`.
+    asked: bool,
+    /// The project whose dialog shows the prompt, see `holds_keys_of`.
+    shows_on: Option<WeakEntity<Workspace>>,
+    /// Draws once more when the time an answer holds the keys ends.
+    _answer_hold: Task<()>,
+}
+
+/// The prompts the host asked something in, see `prompt_holding_keys`.
+#[derive(Default)]
+struct AskedPrompts(Vec<WeakEntity<RemoteConnectionPrompt>>);
+
+impl gpui::Global for AskedPrompts {}
+
+/// How long after an answer what you type is still taken for the password
+/// again, while Zed connects on: long enough for a host to ask again after a
+/// wrong one, short enough that a connection stuck there doesn't hold the
+/// keys.
+const ANSWER_HOLDS_KEYS: Duration = Duration::from_secs(10);
+
+/// The prompt of a connection shown on `window`'s project in front whose
+/// answer is what you type now
+/// (`RemoteConnectionPrompt::holds_the_keys`): of Zed's connection dialog, or
+/// of another dialog that shows one, as Remote Projects. The first one asked
+/// when two do. The Claude sidebar keeps the keys there, as a password typed
+/// elsewhere could go to Claude.
+pub fn prompt_holding_keys(window: &Window, cx: &App) -> Option<Entity<RemoteConnectionPrompt>> {
+    cx.try_global::<AskedPrompts>()?
+        .0
+        .iter()
+        .filter_map(|prompt| prompt.upgrade())
+        .find(|prompt| prompt.read(cx).holds_keys_of(window, cx))
 }
 
 impl Drop for RemoteConnectionPrompt {
@@ -76,11 +118,91 @@ impl RemoteConnectionPrompt {
             prompt_cancellation_task: None,
             is_password_prompt: false,
             is_masked: true,
+            prompted: false,
+            answered_at: None,
+            focus_guard: None,
+            asked: false,
+            shows_on: None,
+            _answer_hold: Task::ready(()),
         }
     }
 
-    pub fn set_cancellation_tx(&mut self, tx: oneshot::Sender<()>) {
+    /// Holds the cancel of the connection this prompt is for. A prompt is
+    /// for one connection at a time: Zed shows one connection dialog in a
+    /// project, and a second connection that finds it still open would
+    /// replace the first one's cancel, which cancels the first, and ask its
+    /// password in the first one's dialog; it fails instead.
+    pub fn set_cancellation_tx(&mut self, tx: oneshot::Sender<()>) -> Result<()> {
+        // Also once the connection is up: its dialog shows until the open
+        // that made it is done with it, and dropping this prompt then
+        // cancels whatever it holds.
+        if self.cancellation.is_some() {
+            anyhow::bail!("Zed is still connecting in this window. Try again once it is connected.");
+        }
         self.cancellation = Some(tx);
+        Ok(())
+    }
+
+    /// The connection this prompt is for still runs: what waits on its
+    /// cancel is still there.
+    pub fn connection_running(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(|cancellation| !cancellation.is_canceled())
+    }
+
+    /// Whether what you type in this window is this prompt's answer: the
+    /// host asks now, or Zed connects on within `ANSWER_HOLDS_KEYS` of an
+    /// answer, as after a password that may be wrong, when what you type is
+    /// the password again. Not once its connection is gone, as a dropped
+    /// connection task can leave its question showing.
+    pub fn holds_the_keys(&self) -> bool {
+        let asking = self
+            .prompt
+            .as_ref()
+            .is_some_and(|(_, answer)| !answer.is_canceled());
+        let just_answered = self
+            .answered_at
+            .is_some_and(|answered| answered.elapsed() < ANSWER_HOLDS_KEYS);
+        asking || (just_answered && self.connection_running())
+    }
+
+    /// The project whose dialog shows this prompt, said by what made the
+    /// dialog. A prompt that doesn't know it holds no keys.
+    pub fn show_on(&mut self, workspace: WeakEntity<Workspace>) {
+        self.shows_on = Some(workspace);
+    }
+
+    /// Its dialog doesn't show it now, as Remote Projects while another
+    /// host is selected: it holds no keys until it shows again.
+    pub fn hide(&mut self) {
+        self.shows_on = None;
+    }
+
+    /// Whether the project it shows on is the one in front of `window`;
+    /// None when it doesn't know where it shows.
+    fn shows_in_front(&self, window: &Window, cx: &App) -> Option<bool> {
+        let shows_on = self.shows_on.as_ref()?;
+        Some(
+            window
+                .root::<workspace::MultiWorkspace>()
+                .flatten()
+                .is_some_and(|multi_workspace| {
+                    multi_workspace.read(cx).workspace().downgrade() == *shows_on
+                }),
+        )
+    }
+
+    /// Whether it holds the keys of `window` (`holds_the_keys`): the project
+    /// it shows on is the one in front there.
+    fn holds_keys_of(&self, window: &Window, cx: &App) -> bool {
+        self.holds_the_keys() && self.shows_in_front(window, cx) == Some(true)
+    }
+
+    /// The focus of the answer, which the dialog that shows it may track
+    /// too, as Zed's connection dialog does also while it connects.
+    pub fn answer_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
+        self.editor.focus_handle(cx)
     }
 
     pub fn set_prompt(
@@ -94,6 +216,7 @@ impl RemoteConnectionPrompt {
         let is_yes_no = prompt.contains("yes/no");
         self.is_password_prompt = !is_yes_no;
         self.is_masked = !is_yes_no;
+        self.prompted = true;
         self.editor.set_masked(self.is_masked, window, cx);
 
         let markdown = cx.new(|cx| Markdown::new_text(prompt.into(), cx));
@@ -107,8 +230,84 @@ impl RemoteConnectionPrompt {
             .ok();
         }));
         self.status_message.take();
-        window.focus(&self.editor.focus_handle(cx), cx);
+        // Not while its project is behind, as you switched projects while
+        // Zed connected: the focus guard gives it the keys once you are back.
+        if self.shows_in_front(window, cx) != Some(false) {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        }
+        // While it holds the keys, and its dialog is in the project in
+        // front, the focus comes back whatever moves it away, as a tab that
+        // opens and focuses its box: a password typed there would go to
+        // Claude. An input method such as Pinyin takes the keys of a text
+        // field before Zed sees them, so the focus has to stay here. The
+        // dialog's root tracks this focus also while it says it connects.
+        if !self.asked {
+            self.asked = true;
+            let this = cx.weak_entity();
+            let asked = &mut cx.default_global::<AskedPrompts>().0;
+            asked.retain(|prompt| prompt.upgrade().is_some());
+            asked.push(this);
+        }
+        if self.focus_guard.is_none() {
+            let answer = self.editor.focus_handle(cx);
+            self.focus_guard = Some(cx.on_focus_out(&answer, window, |_, _, window, cx| {
+                cx.defer_in(window, |this, window, cx| this.take_the_keys_back(window, cx));
+            }));
+        }
         cx.notify();
+    }
+
+    fn take_the_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = self.editor.focus_handle(cx);
+        if answer.contains_focused(window, cx) || !self.holds_keys_of(window, cx) {
+            return;
+        }
+        // Of two prompts that hold the keys, the one asked first keeps
+        // them, as `prompt_holding_keys` says: they don't take turns.
+        let this = cx.entity_id();
+        let first = cx.try_global::<AskedPrompts>().and_then(|asked| {
+            asked
+                .0
+                .iter()
+                .filter_map(|prompt| prompt.upgrade())
+                .find(|prompt| {
+                    prompt.entity_id() == this || prompt.read(cx).holds_keys_of(window, cx)
+                })
+        });
+        if first.is_none_or(|first| first.entity_id() == this) {
+            window.focus(&answer, cx);
+        }
+    }
+
+    /// Types `text` at the end of the answer, as for a key typed elsewhere
+    /// that the Claude sidebar moves here while the host waits for it.
+    pub fn type_into_answer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = self.editor.text(cx) + text;
+        self.editor.set_text(&answer, window, cx);
+        self.editor.move_selection_to_end(window, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn answer(&self, cx: &App) -> String {
+        self.editor.text(cx)
+    }
+
+    /// True while the host waits for an answer (password, passphrase, yes/no).
+    pub fn is_prompting(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// True once the host asked anything during this connection attempt.
+    pub fn prompted(&self) -> bool {
+        self.prompted
+    }
+
+    pub fn status_message(&self) -> Option<SharedString> {
+        self.status_message.clone()
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.editor.focus_handle(cx).is_focused(window)
     }
 
     pub fn set_status(&mut self, status: Option<String>, cx: &mut Context<Self>) {
@@ -125,6 +324,13 @@ impl RemoteConnectionPrompt {
             if let Ok(secure) = EncryptedPassword::try_from(pw.as_ref()) {
                 tx.send(secure).ok();
             }
+            self.answered_at = Some(Instant::now());
+            // A Claude box over the project takes text again then, which
+            // it reads as it draws.
+            self._answer_hold = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ANSWER_HOLDS_KEYS).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            });
             self.editor.clear(window, cx);
         }
     }
@@ -163,6 +369,7 @@ impl Render for RemoteConnectionPrompt {
             .key_context("PasswordPrompt")
             .p_2()
             .size_full()
+
             .when_some(self.prompt.as_ref(), |this, prompt| {
                 this.child(
                     v_flex()
@@ -173,7 +380,14 @@ impl Render for RemoteConnectionPrompt {
                             h_flex()
                                 .w_full()
                                 .justify_between()
-                                .child(MarkdownElement::new(prompt.0.clone(), markdown_style))
+                                // Long lines, such as a host key's fingerprint,
+                                // wrap rather than run out of view.
+                                .child(
+                                    div().flex_1().min_w_0().child(MarkdownElement::new(
+                                        prompt.0.clone(),
+                                        markdown_style,
+                                    )),
+                                )
                                 .when(is_password_prompt, |this| {
                                     this.child(
                                         IconButton::new("toggle_mask", masked_password_icon)
@@ -577,6 +791,8 @@ pub fn connect_with_modal(
             )));
         };
         let prompt = modal.read(cx).prompt.clone();
+        let shows_on = cx.weak_entity();
+        prompt.update(cx, |prompt, _| prompt.show_on(shows_on));
         connect(
             ConnectionIdentifier::setup(),
             connection_options,
@@ -597,7 +813,11 @@ pub fn connect_with_modal(
 pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::AsyncWindowContext) {
     workspace
         .update_in(cx, |workspace, _window, cx| {
-            if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) {
+            // Not another connection's dialog that still runs: dropping it
+            // would cancel that connection.
+            if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx)
+                && !modal.read(cx).prompt.read(cx).connection_running()
+            {
                 modal.update(cx, |modal, cx| modal.finished(cx));
             }
         })
@@ -719,8 +939,11 @@ pub fn connect(
         _ => None,
     };
     let (tx, mut rx) = oneshot::channel();
-    ui.update(cx, |ui, _cx| ui.set_cancellation_tx(tx));
+    if let Err(error) = ui.update(cx, |ui, _cx| ui.set_cancellation_tx(tx)) {
+        return Task::ready(Err(error));
+    }
 
+    let prompt = ui.downgrade();
     let delegate = Arc::new(RemoteClientDelegate {
         window,
         ui: ui.downgrade(),
@@ -728,14 +951,20 @@ pub fn connect(
     });
 
     cx.spawn(async move |cx| {
-        let connection = remote::connect(connection_options, delegate.clone(), cx);
-        let connection = select! {
-            _ = rx => return Ok(None),
-            result = connection.fuse() => result,
-        }?;
-
-        cx.update(|cx| remote::RemoteClient::new(unique_identifier, connection, rx, delegate, cx))
-            .await
+        let client = async {
+            let connection = remote::connect(connection_options, delegate.clone(), cx);
+            let connection = select! {
+                _ = rx => return Ok(None),
+                result = connection.fuse() => result,
+            }?;
+            cx.update(|cx| remote::RemoteClient::new(unique_identifier, connection, rx, delegate, cx))
+                .await
+        }
+        .await;
+        // Up, failed or cancelled: its prompt holds no keys any more, which a
+        // Claude box reads as it draws.
+        prompt.update(cx, |_, cx| cx.notify()).ok();
+        client
     })
 }
 
@@ -840,6 +1069,81 @@ mod tests {
         cx.run_until_parked();
 
         assert!(prompt.read_with(cx, |prompt, _| prompt.prompt.is_some()));
+    }
+
+    #[gpui::test]
+    fn a_prompt_serves_one_connection(cx: &mut TestAppContext) {
+        initialize_test(cx);
+
+        let window = cx.add_window(|window, cx| Editor::single_line(window, cx));
+        let prompt = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    RemoteConnectionPrompt::new(
+                        "example.com".to_string(),
+                        None,
+                        false,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("test window should remain open");
+
+        let (first, first_waits) = oneshot::channel();
+        prompt.update(cx, |prompt, _| prompt.set_cancellation_tx(first).unwrap());
+        // A second connection that finds this prompt fails and leaves the
+        // first one's cancel, which would cancel it once dropped.
+        let (second, _second_waits) = oneshot::channel();
+        assert!(prompt.update(cx, |prompt, _| prompt.set_cancellation_tx(second).is_err()));
+        assert!(prompt.read_with(cx, |prompt, _| prompt.connection_running()));
+        // Also once the first connection is up: its dialog shows until its
+        // open is done with it.
+        drop(first_waits);
+        assert!(!prompt.read_with(cx, |prompt, _| prompt.connection_running()));
+        let (third, _third_waits) = oneshot::channel();
+        assert!(prompt.update(cx, |prompt, _| prompt.set_cancellation_tx(third).is_err()));
+    }
+
+    #[gpui::test]
+    fn an_answer_holds_the_keys_for_a_while(cx: &mut TestAppContext) {
+        initialize_test(cx);
+
+        let window = cx.add_window(|window, cx| Editor::single_line(window, cx));
+        let prompt = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    RemoteConnectionPrompt::new(
+                        "example.com".to_string(),
+                        None,
+                        false,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("test window should remain open");
+        let (connection, _connection_waits) = oneshot::channel();
+        prompt.update(cx, |prompt, _| prompt.set_cancellation_tx(connection).unwrap());
+        let (answer, _answer_waits) = oneshot::channel();
+        let (_cancel, cancelled) = oneshot::channel();
+        window
+            .update(cx, |_, window, cx| {
+                prompt.update(cx, |prompt, cx| {
+                    prompt.set_prompt("Password:".to_string(), answer, cancelled, window, cx);
+                    assert!(prompt.holds_the_keys());
+                    prompt.confirm(window, cx);
+                })
+            })
+            .expect("test window should remain open");
+        // Zed connects on: what you type is the password again, for a while.
+        assert!(prompt.read_with(cx, |prompt, _| prompt.holds_the_keys()));
+        prompt.update(cx, |prompt, _| {
+            prompt.answered_at = Instant::now().checked_sub(ANSWER_HOLDS_KEYS);
+        });
+        assert!(!prompt.read_with(cx, |prompt, _| prompt.holds_the_keys()));
     }
 
     fn initialize_test(cx: &mut TestAppContext) {

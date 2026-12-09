@@ -307,11 +307,16 @@ fn spawn_posix_spawn(
             |p| p.into_os_string().into_vec(),
         )
     } else {
-        envs.and_then(|e| {
-            e.iter()
+        // Without a full path, posix_spawnp tries each PATH folder in turn, and
+        // on macOS every failed try creates and destroys a process.
+        let path = match envs {
+            Some(envs) => envs
+                .iter()
                 .find(|(k, _)| k.as_os_str() == OsStr::new("PATH"))
-                .and_then(|(_, v)| which::which_in(program, Some(v.as_os_str()), current_dir).ok())
-        })
+                .map(|(_, v)| v.clone()),
+            None => std::env::var_os("PATH"),
+        };
+        path.and_then(|path| which::which_in(program, Some(path), current_dir).ok())
         .map_or_else(
             || program.as_bytes().to_vec(),
             |path| path.into_os_string().into_vec(),
@@ -968,6 +973,20 @@ mod tests {
 
             assert!(output.status.success());
             assert_eq!(output.stdout, b"zed-test-sh");
+        });
+    }
+
+    #[test]
+    fn test_bare_program_preserves_argv0_when_resolved_via_inherited_path() {
+        smol::block_on(async {
+            let output = Command::new("sh")
+                .args(["-c", "printf %s \"$0\""])
+                .output()
+                .await
+                .expect("failed to spawn with the inherited PATH");
+
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"sh");
         });
     }
 

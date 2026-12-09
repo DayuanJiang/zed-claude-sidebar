@@ -1,3 +1,6 @@
+> [!NOTE]
+> This is a personal fork of [Zed](https://github.com/zed-industries/zed), based on v1.22.0. It adds a sidebar that lists the Claude Code sessions of all your projects in one window, on this machine and on SSH hosts, and opens each session in a terminal tab. How it works is described in [crates/claude_sidebar/DESIGN.md](crates/claude_sidebar/DESIGN.md). The fork is not affiliated with Zed Industries.
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)

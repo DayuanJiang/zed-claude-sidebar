@@ -205,6 +205,13 @@ impl MentionSet {
         Some((uri.clone(), mention))
     }
 
+    /// Every mention's content has loaded, such as a pasted image's.
+    pub fn all_resolved(&self) -> bool {
+        self.mentions
+            .values()
+            .all(|(_, task)| task.clone().now_or_never().is_some())
+    }
+
     pub fn set_mentions(&mut self, mentions: HashMap<CreaseId, (MentionUri, MentionTask)>) {
         self.crease_entities
             .retain(|id, _| mentions.contains_key(id));

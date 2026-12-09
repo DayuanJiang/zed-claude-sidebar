@@ -72,12 +72,54 @@ pub(crate) struct ProcessInfo {
     pub(crate) argv: Vec<String>,
 }
 
+/// How many processes above the one in front the shell is looked for.
+const MAX_SHELL_DEPTH: usize = 8;
+
+/// The shell among the terminal's processes: its own child, or, when that
+/// is macOS's `login`, the child of `login` that the process in the
+/// foreground is or comes from (unknown while `login` itself is in front).
+/// Until 2026-11-19 only a process in front that was `login`'s child
+/// itself told: with a program of the shell in front at every refresh,
+/// the shell stayed unknown for as long as the program ran.
+fn choose_shell_pid(
+    child: Pid,
+    child_is_login: bool,
+    foreground: Pid,
+    mut parent_of: impl FnMut(Pid) -> Option<Pid>,
+) -> Option<Pid> {
+    if !child_is_login {
+        return Some(child);
+    }
+    if foreground == child {
+        return None;
+    }
+    let mut process = foreground;
+    for _ in 0..MAX_SHELL_DEPTH {
+        let parent = parent_of(process)?;
+        if parent == child {
+            return Some(process);
+        }
+        process = parent;
+    }
+    None
+}
+
+/// A program the shell started is in front: another process than the
+/// shell, once the shell is known. On macOS the shell has the terminal
+/// before a refresh saw it as `login`'s child; compared with `login`, as
+/// until 2026-11-19, the shell itself counted as a program it started.
+fn runs_program(shell: Option<Pid>, foreground: Option<Pid>) -> bool {
+    shell.is_some_and(|shell| foreground.is_some_and(|foreground| foreground != shell))
+}
+
 /// Fetches Zed-relevant Pseudo-Terminal (PTY) process information
 pub(crate) struct PtyProcessInfo {
     system: RwLock<System>,
     refresh_kind: ProcessRefreshKind,
     pid_getter: ProcessIdGetter,
     last_foreground_pid: Mutex<Option<Pid>>,
+    /// See [`Self::shell_pid`].
+    shell_pid: Mutex<Option<Pid>>,
     pub(crate) current: RwLock<Option<ProcessInfo>>,
     task: Mutex<Option<Task<()>>>,
 }
@@ -109,6 +151,7 @@ impl PtyProcessInfo {
             refresh_kind: process_refresh_kind,
             pid_getter,
             last_foreground_pid: Mutex::new(None),
+            shell_pid: Mutex::new(None),
             current: RwLock::new(None),
             task: Mutex::new(None),
         }
@@ -116,6 +159,20 @@ impl PtyProcessInfo {
 
     pub(crate) fn pid_getter(&self) -> &ProcessIdGetter {
         &self.pid_getter
+    }
+
+    /// The shell's process: the terminal's own child, or on macOS, where
+    /// that is `login`, the shell `login` started, once a refresh found it
+    /// (`login`'s own process until then, see [`Self::shell_runs_program`]).
+    pub(crate) fn shell_pid(&self) -> Pid {
+        self.shell_pid
+            .lock()
+            .unwrap_or_else(|| self.pid_getter.fallback_pid())
+    }
+
+    /// See [`runs_program`].
+    pub(crate) fn shell_runs_program(&self) -> bool {
+        runs_program(*self.shell_pid.lock(), self.pid_getter.pid())
     }
 
     fn refresh(&self) -> Option<MappedRwLockReadGuard<'_, Process>> {
@@ -137,6 +194,23 @@ impl PtyProcessInfo {
             &pids[..]
         };
         system.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, self.refresh_kind);
+        let mut shell_pid = self.shell_pid.lock();
+        if shell_pid.is_none() {
+            let child_is_login = system
+                .process(fallback_pid)
+                .is_some_and(|child| child.name() == "login");
+            *shell_pid = choose_shell_pid(fallback_pid, child_is_login, pid, |process| {
+                if system.process(process).is_none() {
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&[process]),
+                        true,
+                        self.refresh_kind,
+                    );
+                }
+                system.process(process)?.parent()
+            });
+        }
+        drop(shell_pid);
         drop(system);
         RwLockReadGuard::try_map(self.system.read(), |system| system.process(pid)).ok()
     }
@@ -246,6 +320,72 @@ impl PtyProcessInfo {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shell_is_the_child_or_the_one_login_started() {
+        let pid = Pid::from_u32;
+        // Zed (1) started the terminal's child (10), which started 11, which
+        // started the script 12, which started `claude` (13).
+        let parent_of = |process: Pid| match process.as_u32() {
+            10 => Some(pid(1)),
+            11 => Some(pid(10)),
+            12 => Some(pid(11)),
+            13 => Some(pid(12)),
+            _ => None,
+        };
+        // Linux: the terminal's child is the shell, also while `claude` runs.
+        assert_eq!(
+            choose_shell_pid(pid(10), false, pid(10), parent_of),
+            Some(pid(10))
+        );
+        assert_eq!(
+            choose_shell_pid(pid(10), false, pid(12), parent_of),
+            Some(pid(10))
+        );
+        // macOS: the child is `login`; its child in the foreground is the shell.
+        assert_eq!(
+            choose_shell_pid(pid(10), true, pid(11), parent_of),
+            Some(pid(11))
+        );
+        // `login` itself tells nothing yet.
+        assert_eq!(choose_shell_pid(pid(10), true, pid(10), parent_of), None);
+        // A program the shell started tells the shell too, as when the first
+        // refresh comes once the script runs.
+        assert_eq!(
+            choose_shell_pid(pid(10), true, pid(12), parent_of),
+            Some(pid(11))
+        );
+        assert_eq!(
+            choose_shell_pid(pid(10), true, pid(13), parent_of),
+            Some(pid(11))
+        );
+        // A process that is gone, or one that doesn't come from `login`.
+        assert_eq!(choose_shell_pid(pid(10), true, pid(99), parent_of), None);
+        assert_eq!(choose_shell_pid(pid(20), true, pid(13), parent_of), None);
+    }
+
+    /// The order on macOS, where Zed starts the tab's shell through
+    /// `/usr/bin/login`: `login` (10) has the terminal, then the shell it
+    /// started (11), which a refresh sees only with the shell's first
+    /// output, then the script typed into the shell (12).
+    #[test]
+    fn the_shell_is_no_program_it_started() {
+        let pid = Pid::from_u32;
+        let parent_of = |process: Pid| match process.as_u32() {
+            11 => Some(pid(10)),
+            12 => Some(pid(11)),
+            _ => None,
+        };
+        let mut shell = choose_shell_pid(pid(10), true, pid(10), parent_of);
+        assert!(!runs_program(shell, Some(pid(10))));
+        // The shell is in front, and no refresh ran since.
+        assert!(!runs_program(shell, Some(pid(11))));
+        shell = choose_shell_pid(pid(10), true, pid(11), parent_of);
+        assert!(!runs_program(shell, Some(pid(11))));
+        assert!(runs_program(shell, Some(pid(12))));
+        // A terminal without a process in front.
+        assert!(!runs_program(shell, None));
+    }
 
     /// Regression test for <https://github.com/zed-industries/zed/issues/58651>:
     /// on Linux, sysinfo keeps an open `/proc/<pid>/stat` handle for every

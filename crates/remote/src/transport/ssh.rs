@@ -11,7 +11,7 @@ use futures::{
     channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
     select_biased,
 };
-use gpui::{App, AppContext as _, AsyncApp, Task};
+use gpui::{App, AppContext as _, AsyncApp, FutureExt as _, Task};
 use parking_lot::Mutex;
 use paths::remote_server_dir_relative;
 use release_channel::{AppVersion, ReleaseChannel};
@@ -311,6 +311,39 @@ impl RemoteConnection for SshRemoteConnection {
         Ok(())
     }
 
+    #[cfg(not(windows))]
+    async fn still_answers(&self) -> bool {
+        // `-O check` asks the master process itself, as with the master gone
+        // ssh would make a connection of its own and answer anyway.
+        let mut check = util::command::new_command("ssh");
+        check
+            .args(["-O", "check", "-o"])
+            .arg(format!("ControlPath={}", self.socket.socket_path.display()))
+            .arg(self.socket.connection_options.ssh_destination())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut answer =
+            answer_over_master(&self.socket.connection_options, &self.socket.socket_path);
+        // A master the user started stays when it no longer reaches the
+        // host, as `kill` leaves it alone; the next connection doesn't use
+        // it until it answers (see `find_existing_control_master`), also when
+        // this check is given up on.
+        let user_master =
+            !self.killed.load(Ordering::Acquire) && self.master_process.lock().is_none();
+        let mut doubt = user_master.then(|| DoubtedMaster(Some(self.socket.socket_path.clone())));
+        let answers = check.status().await.is_ok_and(|status| status.success())
+            && answer
+                .output()
+                .await
+                .is_ok_and(|output| output.status.success());
+        if answers && let Some(doubt) = &mut doubt {
+            doubt.trust();
+        }
+        answers
+    }
+
     fn has_been_killed(&self) -> bool {
         self.killed.load(Ordering::Acquire)
     }
@@ -490,11 +523,12 @@ impl RemoteConnection for SshRemoteConnection {
             if reconnect {
                 proxy_args.push("--reconnect".to_owned());
             }
-            self.socket.ssh_command(
+            // The client tells a server that is gone from other failures by
+            // the proxy's exit code.
+            self.socket.ssh_command_keeping_exit_code(
                 self.ssh_shell_kind,
                 &remote_binary_path.display(self.path_style()),
                 &proxy_args,
-                false,
             )
         } else {
             let mut proxy_args = vec![];
@@ -554,12 +588,67 @@ impl RemoteConnection for SshRemoteConnection {
     }
 }
 
+/// Sockets of ControlMasters the user started whose connection stopped
+/// reaching the host (`still_answers`): `ssh -O check` still passes while
+/// their network is gone, and a connection over one would hang.
+#[cfg(not(windows))]
+static UNANSWERING_MASTERS: std::sync::LazyLock<Mutex<collections::HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Puts a user's ControlMaster among `UNANSWERING_MASTERS` when dropped,
+/// unless it answered (`trust`): a check given up on leaves it there too.
+#[cfg(not(windows))]
+struct DoubtedMaster(Option<PathBuf>);
+
+#[cfg(not(windows))]
+impl DoubtedMaster {
+    fn trust(&mut self) {
+        if let Some(path) = self.0.take() {
+            UNANSWERING_MASTERS.lock().remove(&path);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for DoubtedMaster {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            UNANSWERING_MASTERS.lock().insert(path);
+        }
+    }
+}
+
+/// `exit 0` over the master at `socket_path`, which the host's shell runs:
+/// sh, and also cmd or PowerShell on Windows. Without the connection's port
+/// forwards, which the master holds already.
+#[cfg(not(windows))]
+fn answer_over_master(options: &SshConnectionOptions, socket_path: &Path) -> util::command::Command {
+    let options = SshConnectionOptions {
+        port_forwards: None,
+        ..options.clone()
+    };
+    let mut answer = util::command::new_command("ssh");
+    answer
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(options.additional_args())
+        .args(["-o", "ControlMaster=no", "-o"])
+        .arg(format!("ControlPath={}", socket_path.display()))
+        .arg(options.ssh_destination())
+        .arg("-T")
+        .arg("exit 0")
+        .kill_on_drop(true);
+    answer
+}
+
 /// Check if the user already has an active SSH ControlMaster session for the
 /// given destination. See: https://github.com/zed-industries/zed/issues/45271
 #[cfg(not(windows))]
 async fn find_existing_control_master(
     destination: &str,
     additional_args: &[String],
+    options: &SshConnectionOptions,
 ) -> Option<PathBuf> {
     // Use `ssh -G` to resolve the user's effective SSH config for this host.
     // This expands ControlPath tokens (%h, %p, %r, %C, etc.) into actual paths.
@@ -605,6 +694,7 @@ async fn find_existing_control_master(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
     {
@@ -615,19 +705,36 @@ async fn find_existing_control_master(
         }
     };
 
-    if check.status.success() {
-        log::info!(
-            "reusing existing SSH ControlMaster at {}",
-            control_path.display()
-        );
-        Some(control_path)
-    } else {
+    if !check.status.success() {
+        // Gone: another the user starts there may be used.
+        UNANSWERING_MASTERS.lock().remove(&control_path);
         log::debug!(
             "ControlMaster socket at {} is not alive, creating new connection",
             control_path.display()
         );
-        None
+        return None;
     }
+    // One that stopped reaching the host is used again once it answers; the
+    // caller gives the lookup 5 s.
+    if UNANSWERING_MASTERS.lock().contains(&control_path) {
+        let answers = answer_over_master(options, &control_path)
+            .output()
+            .await
+            .is_ok_and(|output| output.status.success());
+        if !answers {
+            log::info!(
+                "not reusing the SSH ControlMaster at {}, which stopped reaching the host",
+                control_path.display()
+            );
+            return None;
+        }
+        UNANSWERING_MASTERS.lock().remove(&control_path);
+    }
+    log::info!(
+        "reusing existing SSH ControlMaster at {}",
+        control_path.display()
+    );
+    Some(control_path)
 }
 
 impl SshRemoteConnection {
@@ -647,8 +754,18 @@ impl SshRemoteConnection {
         // On non-Windows, check if the user already has an active ControlMaster
         // session for this host. If so, reuse it instead of prompting for auth.
         #[cfg(not(windows))]
+        // A master that hangs, as one whose process is paused, would hold
+        // the connection.
         let reused_socket =
-            find_existing_control_master(&destination, &connection_options.additional_args()).await;
+            find_existing_control_master(
+                &destination,
+                &connection_options.additional_args(),
+                &connection_options,
+            )
+                .with_timeout(Duration::from_secs(5), cx.background_executor())
+                .await
+                .ok()
+                .flatten();
 
         #[cfg(not(windows))]
         let (socket, master_process_option) = if let Some(reused_path) = reused_socket {
@@ -1353,7 +1470,36 @@ impl SshSocket {
         args: &[impl AsRef<str>],
         allow_pseudo_tty: bool,
     ) -> util::command::Command {
-        let mut command = util::command::new_command("ssh");
+        let to_run = Self::command_line(shell_kind, program, args);
+        self.ssh_command_running(to_run, allow_pseudo_tty)
+    }
+
+    /// Like `ssh_command`, for a program whose exit code the caller reads.
+    /// Windows PowerShell exits with 1 when the last native command of a
+    /// `-Command` script fails, whatever code that command returned.
+    fn ssh_command_keeping_exit_code(
+        &self,
+        shell_kind: ShellKind,
+        program: &str,
+        args: &[impl AsRef<str>],
+    ) -> util::command::Command {
+        let to_run = Self::command_line_keeping_exit_code(shell_kind, program, args);
+        self.ssh_command_running(to_run, false)
+    }
+
+    fn command_line_keeping_exit_code(
+        shell_kind: ShellKind,
+        program: &str,
+        args: &[impl AsRef<str>],
+    ) -> String {
+        let mut to_run = Self::command_line(shell_kind, program, args);
+        if matches!(shell_kind, ShellKind::PowerShell | ShellKind::Pwsh) {
+            to_run.push_str("; exit $LASTEXITCODE");
+        }
+        to_run
+    }
+
+    fn command_line(shell_kind: ShellKind, program: &str, args: &[impl AsRef<str>]) -> String {
         let program = shell_kind.prepend_command_prefix(program);
         let mut to_run = shell_kind
             .try_quote_prefix_aware(&program)
@@ -1368,12 +1514,20 @@ impl SshSocket {
             to_run.push(' ');
             to_run.push_str(&shell_kind.try_quote(arg.as_ref()).expect("shell quoting"));
         }
-        let to_run = if shell_kind == ShellKind::Cmd {
+        if shell_kind == ShellKind::Cmd {
             to_run // 'cd' prints the current directory in CMD
         } else {
             let separator = shell_kind.sequential_commands_separator();
             format!("cd{separator} {to_run}")
-        };
+        }
+    }
+
+    fn ssh_command_running(
+        &self,
+        to_run: String,
+        allow_pseudo_tty: bool,
+    ) -> util::command::Command {
+        let mut command = util::command::new_command("ssh");
         self.ssh_options(&mut command, true, None)
             .arg(self.connection_options.ssh_destination());
         if !allow_pseudo_tty {
@@ -2072,6 +2226,19 @@ fn build_command_windows(
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_user_master_is_doubted_unless_it_answered() {
+        let path = PathBuf::from("/tmp/test-control-master-that-stopped-answering");
+        // A check given up on, as by the reconnect's timeout.
+        drop(DoubtedMaster(Some(path.clone())));
+        assert!(UNANSWERING_MASTERS.lock().contains(&path));
+        let mut doubt = DoubtedMaster(Some(path.clone()));
+        doubt.trust();
+        drop(doubt);
+        assert!(!UNANSWERING_MASTERS.lock().contains(&path));
+    }
+
     #[test]
     fn test_build_command() -> Result<()> {
         let mut input_env = HashMap::default();
@@ -2168,6 +2335,30 @@ mod tests {
         assert_eq!(command.env, env);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_proxy_exit_code_reaches_the_client_from_powershell() {
+        let program = r"C:\Users\me\.zed_server\zed-remote-server.exe";
+        let args = ["proxy", "--identifier", "workspace-1", "--reconnect"];
+        assert_eq!(
+            SshSocket::command_line_keeping_exit_code(ShellKind::PowerShell, program, &args),
+            format!(
+                "{}; exit $LASTEXITCODE",
+                SshSocket::command_line(ShellKind::PowerShell, program, &args)
+            )
+        );
+        assert!(
+            SshSocket::command_line_keeping_exit_code(ShellKind::Pwsh, program, &args)
+                .ends_with("; exit $LASTEXITCODE")
+        );
+        // Other shells pass on the exit code of their last command already.
+        for shell_kind in [ShellKind::Posix, ShellKind::Cmd] {
+            assert_eq!(
+                SshSocket::command_line_keeping_exit_code(shell_kind, program, &args),
+                SshSocket::command_line(shell_kind, program, &args)
+            );
+        }
     }
 
     #[test]

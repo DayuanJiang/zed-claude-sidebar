@@ -612,7 +612,6 @@ dependencies = [
 [[package]]
 name = "alacritty_terminal"
 version = "0.26.1-dev"
-source = "git+https://github.com/zed-industries/alacritty?rev=4c129667ce56611becdc82de6e28218c80e2e88f#4c129667ce56611becdc82de6e28218c80e2e88f"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -3086,6 +3085,99 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1d728cc89cf3aee9ff92b05e62b19ee65a02b5702cff7d5a377e32c6ae29d8d"
 
 [[package]]
+name = "claude_index"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "claude_sessions"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "async-channel 2.5.0",
+ "chrono",
+ "claude_index",
+ "collections",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "util",
+]
+
+[[package]]
+name = "claude_sidebar"
+version = "0.1.0"
+dependencies = [
+ "acp_thread",
+ "agent-client-protocol",
+ "agent_servers",
+ "agent_settings",
+ "agent_ui",
+ "anyhow",
+ "audio",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "claude_index",
+ "claude_sessions",
+ "client",
+ "clock",
+ "collections",
+ "copilot",
+ "ctor",
+ "db",
+ "editor",
+ "extension",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "http_client",
+ "language",
+ "libc",
+ "log",
+ "menu",
+ "node_runtime",
+ "parking_lot",
+ "paths",
+ "project",
+ "pulldown-cmark 0.13.4",
+ "recent_projects",
+ "release_channel",
+ "remote",
+ "remote_connection",
+ "remote_server",
+ "semver",
+ "serde",
+ "serde_json",
+ "settings",
+ "sha2",
+ "smol",
+ "task",
+ "tempfile",
+ "terminal",
+ "terminal_view",
+ "theme",
+ "theme_settings",
+ "ui",
+ "unicode-width 0.2.2",
+ "util",
+ "uuid",
+ "workspace",
+ "zed_actions",
+]
+
+[[package]]
 name = "cli"
 version = "0.1.0"
 dependencies = [
@@ -3770,6 +3862,7 @@ name = "copilot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "client",
  "collections",
  "command_palette_hooks",
  "copilot_chat",
@@ -12144,6 +12237,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-pdf-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c14ed801ae810c6ba487cedd7616bb48f9a8e37940042f57e862538e2c7db117"
+dependencies = [
+ "bitflags 2.13.1",
+ "objc2 0.6.3",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-quartz-core"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12895,6 +13001,47 @@ name = "pciid-parser"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0008e816fcdaf229cdd540e9b6ca2dc4a10d65c31624abb546c6420a02846e61"
+
+[[package]]
+name = "pdf_viewer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "client",
+ "clock",
+ "db",
+ "editor",
+ "extension",
+ "file_icons",
+ "fs",
+ "gpui",
+ "http_client",
+ "image",
+ "language",
+ "log",
+ "node_runtime",
+ "objc2 0.6.3",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-pdf-kit",
+ "parking_lot",
+ "paths",
+ "project",
+ "regex",
+ "release_channel",
+ "remote",
+ "remote_server",
+ "semver",
+ "serde_json",
+ "settings",
+ "smallvec",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
 
 [[package]]
 name = "peg"
@@ -15032,6 +15179,7 @@ dependencies = [
  "remote_connection",
  "remote_server",
  "semver",
+ "serde",
  "serde_json",
  "settings",
  "telemetry",
@@ -15196,6 +15344,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "sha2",
  "smol",
  "telemetry",
  "tempfile",
@@ -18333,6 +18482,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-recursion",
+ "base64 0.22.1",
  "breadcrumbs",
  "collections",
  "db",
@@ -18358,6 +18508,7 @@ dependencies = [
  "shellexpand",
  "shlex 1.3.0",
  "task",
+ "tempfile",
  "terminal",
  "theme",
  "theme_settings",
@@ -20045,8 +20196,6 @@ dependencies = [
 [[package]]
 name = "vte"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -22880,6 +23029,7 @@ dependencies = [
  "channel",
  "chrono",
  "clap",
+ "claude_sidebar",
  "cli",
  "client",
  "clock",
@@ -22891,6 +23041,7 @@ dependencies = [
  "copilot",
  "copilot_chat",
  "copilot_ui",
+ "core-foundation 0.10.0",
  "crashes",
  "dap_adapters",
  "db",
@@ -22957,6 +23108,7 @@ dependencies = [
  "outline_panel",
  "parking_lot",
  "paths",
+ "pdf_viewer",
  "picker",
  "pkg-config",
  "pretty_assertions",
@@ -23219,6 +23371,21 @@ name = "zed_proto"
 version = "0.3.4"
 dependencies = [
  "zed_extension_api 0.7.0",
+]
+
+[[package]]
+name = "zed_term"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "base64 0.22.1",
+ "claude_index",
+ "libc",
+ "parking_lot",
+ "serde_json",
+ "unicode-width 0.2.2",
+ "uuid",
 ]
 
 [[package]]

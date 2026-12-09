@@ -4698,6 +4698,27 @@ async fn test_upsell_dismissed_via_dismissable_api(cx: &mut TestAppContext) {
     kvp.delete_kvp(ZedPredictUpsell::KEY.into()).await.unwrap();
 }
 
+#[gpui::test]
+async fn test_projects_share_one_copilot(cx: &mut TestAppContext) {
+    let (ep_store, _requests) = init_test_with_fake_client(cx);
+    let (copilot, _server) = Copilot::fake(cx);
+    cx.update(|cx| cx.set_global(GlobalCopilotAuth(copilot.clone())));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/one"), json!({ "a.txt": "" })).await;
+    fs.insert_tree(path!("/two"), json!({ "b.txt": "" })).await;
+    let project_one = Project::test(fs.clone(), [path!("/one").as_ref()], cx).await;
+    let project_two = Project::test(fs, [path!("/two").as_ref()], cx).await;
+
+    let copilots = ep_store.update(cx, |ep_store, cx| {
+        [
+            ep_store.start_copilot_for_project(&project_one, cx),
+            ep_store.start_copilot_for_project(&project_two, cx),
+            ep_store.start_copilot_for_project(&project_one, cx),
+        ]
+    });
+    assert_eq!(copilots, [Some(copilot.clone()), Some(copilot.clone()), Some(copilot)]);
+}
+
 #[ctor::ctor(unsafe)]
 fn init_logger() {
     zlog::init_test();

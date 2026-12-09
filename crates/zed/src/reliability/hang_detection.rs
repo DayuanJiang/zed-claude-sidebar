@@ -107,7 +107,7 @@ fn start_hang_detection(
     )));
     let started = Instant::now();
     let startup = *STARTUP_TIME.get().unwrap_or(&started);
-    let mut log = logging::Reporter::new(monitor_interval, report_longer_then, foreground_thread);
+    let mut log = logging::Reporter::new(report_longer_then, foreground_thread);
 
     cx.on_app_quit({
         let telemetry = Arc::clone(&telemetry);
@@ -147,26 +147,33 @@ fn start_hang_detection(
                 let task_stats = profiler::take_all_stats(TasksIncluded::CompletedAndRunning);
                 let action_stats = profiler::take_action_stats();
 
-                {
+                let incidents: Vec<_> = {
                     let mut incident_detector = incident_detector.lock();
                     let incidents = incident_detector.poll();
                     let first_present_at = incident_detector.first_present_at();
                     drop(incident_detector);
 
+                    let incidents: Vec<_> = incidents
+                        .iter()
+                        .map(|incident| {
+                            SerializedHangIncident::convert(
+                                startup,
+                                incident,
+                                MAX_SERIALIZED_CONTRIBUTORS,
+                                first_present_at,
+                            )
+                        })
+                        .collect();
                     let mut telemetry = telemetry.lock();
                     for incident in &incidents {
-                        let serialized_incident = SerializedHangIncident::convert(
-                            startup,
-                            incident,
-                            MAX_SERIALIZED_CONTRIBUTORS,
-                            first_present_at,
-                        );
-                        telemetry.add(serialized_incident);
+                        telemetry.add(incident.clone());
                     }
                     telemetry.send_periodically();
-                }
+                    incidents
+                };
 
-                let should_write_trace = log.check_and_report(&task_stats, &action_stats);
+                let should_write_trace =
+                    log.check_and_report(Instant::now(), &task_stats, &action_stats, &incidents);
                 if should_write_trace {
                     if let Some(path) = task_traces::save_any(foreground_thread) {
                         log::info!("Task trace has been saved to: {}", path.display());

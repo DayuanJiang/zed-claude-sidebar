@@ -471,17 +471,21 @@ impl TaskStatistics {
         let yielded_after = task.poll_duration();
         if yielded_after >= self.poll_time_to_beat {
             std::hint::cold_path(); // most tasks are not the worst, optimize for that
+            // The five longest polls. Until 2026-11-19 a poll had to take
+            // as long as the youngest task among the five had lived: the
+            // five were soon polls of tasks as old as the window, and no
+            // hang of a younger task got in before the next reset.
             let to_replace = self
                 .longest_poll_times
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|task| task.poll_duration())
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_poll_times[to_replace] = task;
 
             self.poll_time_to_beat = self
                 .longest_poll_times
                 .iter()
-                .map(|task| task.since_spawn())
+                .map(|task| task.poll_duration())
                 .min()
                 .expect("never empty");
         }
@@ -1567,6 +1571,47 @@ mod tests {
         assert!(trace_enabled());
         drop(second_scope);
         assert!(!trace_enabled());
+    }
+
+    // Read on 2026-11-19: the five kept were soon polls of tasks as old
+    // as the window, and the hangs of the rest of that second were left
+    // out of the log's counts.
+    #[test]
+    fn keeps_the_longest_polls_whatever_the_age_of_their_tasks() {
+        let location = std::panic::Location::caller();
+        let window_opened = Instant::now();
+        let last_reset = window_opened + Duration::from_secs(3600);
+        let mut stats = TaskStatistics::default();
+        let mut now = last_reset;
+        let mut poll = |spawned: Instant, milliseconds: u64| {
+            let end = now + Duration::from_millis(milliseconds);
+            stats.add_yield_timing(TaskTiming {
+                location,
+                spawned: SpawnTime(spawned),
+                start: now,
+                end: YieldTime(end),
+            });
+            now = end;
+        };
+
+        for _ in 0..8 {
+            poll(window_opened, 1);
+        }
+        for hang in [150, 120, 200, 110, 130, 180, 105] {
+            poll(last_reset, hang);
+        }
+        for _ in 0..8 {
+            poll(window_opened, 1);
+        }
+
+        let kept: Vec<_> = stats
+            .longest_poll_times
+            .iter()
+            .map(|poll| poll.poll_duration().as_millis())
+            .sorted()
+            .rev()
+            .collect();
+        assert_eq!(kept, [200, 180, 150, 130, 120]);
     }
 
     const FRAME: Duration = Duration::from_millis(16);

@@ -5,28 +5,33 @@ use crate::{
     },
     ssh_config::parse_ssh_config_hosts,
 };
+mod browser;
 mod filter;
 
+use anyhow::Context as _;
+use browser::{CachedDir, ConnectionStatus, ListingCache, ServerBrowser};
+use chrono::{DateTime, Utc};
 use dev_container::{
     DevContainerConfig, DevContainerContext, find_devcontainer_configs,
     start_dev_container_with_config,
 };
-use editor::Editor;
+use editor::{Editor, EditorEvent, MultiBufferOffset};
 use extension_host::ExtensionStore;
 use filter::{FilterData, FilteredServer};
 use futures::{FutureExt, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity, Window,
+    Action, AnyElement, AnyWindowHandle, App, ClickEvent, ClipboardItem, Context, DismissEvent,
+    Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, ScrollHandle, Subscription, Task,
+    TaskExt, WeakEntity, Window, actions,
 };
 use log::{debug, info};
 use open_path_prompt::OpenPathDelegate;
 use paths::{global_ssh_config_file, user_ssh_config_file};
-use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{Fs, Project};
+use picker::{Picker, PickerDelegate};
+use project::{DirectoryLister, Fs, Project};
 use remote::{
     RemoteClient, RemoteConnectionOptions, SshConnectionOptions, WslConnectionOptions,
-    remote_client::ConnectionIdentifier,
+    remote_client::{ConnectionIdentifier, Interactive},
 };
 use settings::{
     RemoteProject, RemoteSettingsContent, Settings as _, SettingsStore, update_settings_file,
@@ -34,14 +39,16 @@ use settings::{
 };
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 use ui::{
-    CommonAnimationExt, HighlightedLabel, IconButtonShape, KeyBinding, ListItem, ListSeparator,
-    ModalHeader, Navigable, NavigableEntry, Tooltip, prelude::*,
+    ButtonLike, CommonAnimationExt, ContextMenu, HighlightedLabel, IconButtonShape, KeyBinding,
+    ListItem, ListSeparator, ModalHeader, Navigable, NavigableEntry, PopoverMenu, Tooltip,
+    prelude::*,
 };
 use util::{
     ResultExt,
@@ -49,7 +56,8 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    AppState, DismissDecision, ModalView, MultiWorkspace, OpenLog, OpenOptions, Toast, Workspace,
+    AppState, DismissDecision, ModalView, MultiWorkspace, OpenLog, OpenOptions,
+    SerializedWorkspaceLocation, Toast, Workspace, WorkspaceDb,
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
@@ -57,7 +65,6 @@ use workspace::{
 pub struct RemoteServerProjects {
     mode: Mode,
     focus_handle: FocusHandle,
-    default_picker: Entity<Picker<RemoteServerPickerDelegate>>,
     workspace: WeakEntity<Workspace>,
     retained_connections: Vec<Entity<RemoteClient>>,
     ssh_config_updates: Task<()>,
@@ -66,6 +73,28 @@ pub struct RemoteServerProjects {
     dev_container_picker: Option<Entity<Picker<DevContainerPickerDelegate>>>,
     _subscriptions: Vec<Subscription>,
     allow_dismissal: bool,
+    query_editor: Entity<Editor>,
+    state: DefaultState,
+    selected_server: usize,
+    pane_focus: PaneFocus,
+    selected_row: usize,
+    /// Paths of the selected entry, so the selection follows the entry when
+    /// status rows appear or disappear above it.
+    selected_paths: Option<Vec<String>>,
+    browsers: HashMap<String, ServerBrowser>,
+    cache: ListingCache,
+    recent_times: HashMap<(String, Vec<String>), DateTime<Utc>>,
+    new_folder: Option<Entity<Editor>>,
+    list_scroll_handle: ScrollHandle,
+    window_handle: AnyWindowHandle,
+    /// Remote projects open in any window, refreshed outside of rendering
+    /// because window roots can't be read while they render.
+    open_projects: Vec<OpenProject>,
+    filter_task: Task<()>,
+    auto_connect_task: Task<()>,
+    /// Server to select once settings catch up, after adding one.
+    pending_select_key: Option<String>,
+    _recent_times_task: Task<()>,
 }
 
 struct CreateRemoteServer {
@@ -392,7 +421,41 @@ impl ProjectPicker {
     ) -> Entity<Self> {
         let (tx, rx) = oneshot::channel();
         let lister = project::DirectoryLister::Project(project.clone());
-        let delegate = open_path_prompt::OpenPathDelegate::new(tx, lister, false, cx).show_hidden();
+        let delegate = open_path_prompt::OpenPathDelegate::new(tx, lister, false, cx)
+            .show_hidden()
+            .directories_only()
+            .with_footer(Arc::new(|_, cx| {
+                Some(
+                    h_flex()
+                        .w_full()
+                        .p_1p5()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .child(
+                            Label::new("Tab enters a folder")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .ml_1(),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("open-listed-folder", "Open This Folder")
+                                .key_binding(KeyBinding::for_action(&menu::SecondaryConfirm, cx))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("open-selected-folder", "Open Selected")
+                                .key_binding(KeyBinding::for_action(&menu::Confirm, cx))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(menu::Confirm.boxed_clone(), cx)
+                                }),
+                        )
+                        .into_any_element(),
+                )
+            }));
 
         let picker = cx.new(|cx| {
             let picker = Picker::uniform_list(delegate, window, cx).embedded();
@@ -441,6 +504,13 @@ impl ProjectPicker {
                             .log_err()?;
                         return None;
                     };
+
+                    // The prompt's "open this directory" row leaves a trailing
+                    // `/./`; saved paths should name the folder plainly.
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .map(|path| PathBuf::from(browser::normalize_path(&path.to_string_lossy())))
+                        .collect();
 
                     let app_state = workspace
                         .read_with(cx, |workspace, _| workspace.app_state().clone())
@@ -801,588 +871,11 @@ enum Mode {
 }
 
 impl Mode {
-    /// The default mode is backed by [`RemoteServerProjects::default_picker`],
-    /// which is rebuilt from settings independently, so this just selects the
+    /// The default mode's server list is rebuilt from settings by
+    /// [`RemoteServerProjects::refresh_servers`], so this just selects the
     /// variant and ignores its arguments.
     fn default_mode(_ssh_config_servers: &BTreeSet<SharedString>, _cx: &mut App) -> Self {
         Self::Default
-    }
-}
-
-enum RemoteMatch {
-    AddServer,
-    AddDevContainer,
-    AddWsl,
-    Separator,
-    ServerHeader {
-        server: usize,
-        host_positions: Vec<usize>,
-    },
-    Project {
-        server: usize,
-        project: usize,
-        positions: Vec<usize>,
-    },
-    OpenFolder {
-        server: usize,
-    },
-    ViewServerOptions {
-        server: usize,
-    },
-}
-
-impl RemoteMatch {
-    fn is_selectable(&self) -> bool {
-        !matches!(
-            self,
-            RemoteMatch::Separator | RemoteMatch::ServerHeader { .. }
-        )
-    }
-}
-
-struct RemoteServerPickerDelegate {
-    remote_server_projects: WeakEntity<RemoteServerProjects>,
-    state: DefaultState,
-    matches: Vec<RemoteMatch>,
-    selected_index: usize,
-    query: String,
-    has_open_project: bool,
-    is_local: bool,
-}
-
-impl RemoteServerPickerDelegate {
-    fn new(
-        remote_server_projects: WeakEntity<RemoteServerProjects>,
-        ssh_config_servers: &BTreeSet<SharedString>,
-        has_open_project: bool,
-        is_local: bool,
-        cx: &mut App,
-    ) -> Self {
-        let mut this = Self {
-            remote_server_projects,
-            state: DefaultState::new(ssh_config_servers, cx),
-            matches: Vec::new(),
-            selected_index: 0,
-            query: String::new(),
-            has_open_project,
-            is_local,
-        };
-        this.rebuild_matches();
-        this
-    }
-
-    fn reload(
-        &mut self,
-        ssh_config_servers: &BTreeSet<SharedString>,
-        has_open_project: bool,
-        is_local: bool,
-        cx: &mut App,
-    ) {
-        self.has_open_project = has_open_project;
-        self.is_local = is_local;
-        self.state = DefaultState::new(ssh_config_servers, cx);
-        // Settings/ssh-config changes are rare, so re-applying the active query
-        // synchronously here is fine; the per-keystroke path filters off-thread.
-        self.state.filter_sync(self.query.trim());
-        self.rebuild_matches();
-    }
-
-    /// Flattens the current (already-filtered) `DefaultState` into the picker's
-    /// match list. The fuzzy filtering itself runs separately (off-thread on the
-    /// keystroke path, see [`Self::update_matches`]); this only reads
-    /// [`DefaultState::filtered_servers`].
-    fn rebuild_matches(&mut self) {
-        let has_open_project = self.has_open_project;
-        let is_local = self.is_local;
-
-        let mut matches = Vec::new();
-        if self.query.trim().is_empty() {
-            matches.push(RemoteMatch::AddServer);
-            if has_open_project && is_local {
-                matches.push(RemoteMatch::AddDevContainer);
-            }
-            if cfg!(target_os = "windows") {
-                matches.push(RemoteMatch::AddWsl);
-            }
-        }
-
-        let push_server = |matches: &mut Vec<RemoteMatch>,
-                           server_index: usize,
-                           server: &RemoteEntry,
-                           host_positions: Vec<usize>,
-                           project_matches: Vec<(usize, Vec<usize>)>| {
-            if !matches.is_empty() {
-                matches.push(RemoteMatch::Separator);
-            }
-            matches.push(RemoteMatch::ServerHeader {
-                server: server_index,
-                host_positions,
-            });
-            match server {
-                RemoteEntry::Project { .. } => {
-                    for (project, positions) in project_matches {
-                        matches.push(RemoteMatch::Project {
-                            server: server_index,
-                            project,
-                            positions,
-                        });
-                    }
-                    matches.push(RemoteMatch::OpenFolder {
-                        server: server_index,
-                    });
-                    matches.push(RemoteMatch::ViewServerOptions {
-                        server: server_index,
-                    });
-                }
-                RemoteEntry::SshConfig { .. } => {
-                    matches.push(RemoteMatch::OpenFolder {
-                        server: server_index,
-                    });
-                }
-            }
-        };
-
-        match &self.state.filtered_servers {
-            None => {
-                for (server_index, server) in self.state.servers.iter().enumerate() {
-                    let project_matches = match server {
-                        RemoteEntry::Project { projects, .. } => {
-                            (0..projects.len()).map(|p| (p, Vec::new())).collect()
-                        }
-                        RemoteEntry::SshConfig { .. } => Vec::new(),
-                    };
-                    push_server(
-                        &mut matches,
-                        server_index,
-                        server,
-                        Vec::new(),
-                        project_matches,
-                    );
-                }
-            }
-            Some(results) => {
-                for filtered in results {
-                    let server_index = filtered.server_index;
-                    let Some(server) = self.state.servers.get(server_index) else {
-                        continue;
-                    };
-                    let project_matches = filtered
-                        .project_matches
-                        .iter()
-                        .map(|pm| (pm.project_index, pm.path_positions.clone()))
-                        .collect();
-                    push_server(
-                        &mut matches,
-                        server_index,
-                        server,
-                        filtered.host_positions.clone(),
-                        project_matches,
-                    );
-                }
-            }
-        }
-
-        self.matches = matches;
-        self.selected_index = self
-            .matches
-            .iter()
-            .position(RemoteMatch::is_selectable)
-            .unwrap_or(0);
-    }
-
-    fn render_server_header(
-        &self,
-        server_index: usize,
-        host_positions: &[usize],
-    ) -> Option<AnyElement> {
-        let server = self.state.servers.get(server_index)?;
-        let connection = server.connection().into_owned();
-        let (main_label, aux_label, is_wsl) = match &connection {
-            Connection::Ssh(connection) => {
-                if let Some(nickname) = connection.nickname.clone() {
-                    let aux_label = SharedString::from(format!("({})", connection.host));
-                    (nickname, Some(aux_label), false)
-                } else {
-                    (connection.host.clone(), None, false)
-                }
-            }
-            Connection::Wsl(connection) => (connection.distro_name.clone(), None, true),
-            Connection::DevContainer(connection) => (connection.name.clone(), None, false),
-        };
-        Some(
-            h_flex()
-                .w_full()
-                .pt_1()
-                .px_3()
-                .gap_1()
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .max_w_96()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .when(is_wsl, |this| {
-                            this.child(
-                                Label::new("WSL:")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                        })
-                        .child(
-                            HighlightedLabel::new(main_label, host_positions.to_vec())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                )
-                .children(
-                    aux_label
-                        .map(|label| Label::new(label).size(LabelSize::Small).color(Color::Muted)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_action_item(
-        &self,
-        ix: usize,
-        icon: IconName,
-        label: &'static str,
-        selected: bool,
-    ) -> AnyElement {
-        ListItem::new(("remote-action", ix))
-            .toggle_state(selected)
-            .inset(true)
-            .spacing(ui::ListItemSpacing::Sparse)
-            .start_slot(Icon::new(icon).color(Color::Muted))
-            .child(Label::new(label))
-            .into_any_element()
-    }
-}
-
-impl PickerDelegate for RemoteServerPickerDelegate {
-    type ListItem = AnyElement;
-
-    fn name() -> &'static str {
-        "RemoteServerPicker"
-    }
-
-    fn match_count(&self) -> usize {
-        self.matches.len()
-    }
-
-    fn selected_index(&self) -> usize {
-        self.selected_index
-    }
-
-    fn set_selected_index(
-        &mut self,
-        ix: usize,
-        _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
-    ) {
-        self.selected_index = ix;
-    }
-
-    fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
-        self.matches.get(ix).is_some_and(RemoteMatch::is_selectable)
-    }
-
-    fn editor_position(&self) -> PickerEditorPosition {
-        PickerEditorPosition::Start
-    }
-
-    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Search remote projects…".into()
-    }
-
-    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some("No matching remote projects.".into())
-    }
-
-    fn update_matches(
-        &mut self,
-        query: String,
-        window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) -> Task<()> {
-        self.query = query;
-        let query = self.query.trim().to_string();
-
-        if query.is_empty() {
-            self.state.filtered_servers = None;
-            self.rebuild_matches();
-            cx.notify();
-            return Task::ready(());
-        }
-
-        let filter_data = self.state.filter_data.clone();
-        let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |picker, cx| {
-            // A fresh, never-set cancel flag: stale runs are abandoned when the
-            // Picker drops this task on the next keystroke, so out-of-order
-            // results can't be applied (mirrors `command_palette`).
-            let cancel = AtomicBool::new(false);
-            let Some(results) = filter::run_async(&filter_data, &query, &cancel, executor).await
-            else {
-                return;
-            };
-            picker
-                .update(cx, |picker, cx| {
-                    picker.delegate.state.filtered_servers = Some(results);
-                    picker.delegate.rebuild_matches();
-                    cx.notify();
-                })
-                .ok();
-        })
-    }
-
-    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(entry) = self.matches.get(self.selected_index) else {
-            return;
-        };
-        let remote_server_projects = self.remote_server_projects.clone();
-        match entry {
-            RemoteMatch::Separator | RemoteMatch::ServerHeader { .. } => {}
-            RemoteMatch::AddServer => {
-                remote_server_projects
-                    .update(cx, |this, cx| {
-                        this.mode = Mode::CreateRemoteServer(CreateRemoteServer::new(window, cx));
-                        cx.notify();
-                    })
-                    .ok();
-            }
-            RemoteMatch::AddDevContainer => {
-                remote_server_projects
-                    .update(cx, |this, cx| {
-                        this.init_dev_container_mode(window, cx);
-                    })
-                    .ok();
-            }
-            RemoteMatch::AddWsl => {
-                #[cfg(target_os = "windows")]
-                remote_server_projects
-                    .update(cx, |this, cx| {
-                        this.mode = Mode::AddWslDistro(AddWslDistro::new(window, cx));
-                        cx.notify();
-                    })
-                    .ok();
-            }
-            RemoteMatch::Project {
-                server, project, ..
-            } => {
-                let Some(RemoteEntry::Project {
-                    connection,
-                    index,
-                    projects,
-                    ..
-                }) = self.state.servers.get(*server)
-                else {
-                    return;
-                };
-                let Some(project_entry) = projects.get(*project) else {
-                    return;
-                };
-                let connection = connection.clone();
-                let index = *index;
-                let project = project_entry.project.clone();
-                remote_server_projects
-                    .update(cx, |this, cx| {
-                        this.open_remote_project_entry(
-                            index, project, connection, secondary, window, cx,
-                        );
-                    })
-                    .ok();
-            }
-            RemoteMatch::OpenFolder { server } => {
-                let Some(server_entry) = self.state.servers.get(*server) else {
-                    return;
-                };
-                cx.emit(DismissEvent);
-                match server_entry {
-                    RemoteEntry::Project {
-                        connection, index, ..
-                    } => {
-                        let connection = connection.clone();
-                        let index = *index;
-                        remote_server_projects
-                            .update(cx, |this, cx| {
-                                this.create_remote_project(index, connection.into(), window, cx);
-                            })
-                            .ok();
-                    }
-                    RemoteEntry::SshConfig { host, .. } => {
-                        let host = host.clone();
-                        let connection = server_entry.connection().into_owned();
-                        remote_server_projects
-                            .update(cx, |this, cx| {
-                                let new_ix = this.create_host_from_ssh_config(&host, cx);
-                                this.create_remote_project(
-                                    new_ix.into(),
-                                    connection.into(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
-                    }
-                }
-            }
-            RemoteMatch::ViewServerOptions { server } => {
-                let Some(RemoteEntry::Project {
-                    connection, index, ..
-                }) = self.state.servers.get(*server)
-                else {
-                    return;
-                };
-                let connection = connection.clone();
-                let index = *index;
-                remote_server_projects
-                    .update(cx, |this, cx| {
-                        this.view_server_options((index, connection.into()), window, cx);
-                    })
-                    .ok();
-            }
-        }
-    }
-
-    fn dismissed(&mut self, _window: &mut Window, _cx: &mut Context<Picker<Self>>) {}
-
-    fn render_match(
-        &self,
-        ix: usize,
-        selected: bool,
-        _window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) -> Option<Self::ListItem> {
-        let entry = self.matches.get(ix)?;
-        match entry {
-            RemoteMatch::Separator => Some(div().child(ListSeparator).into_any_element()),
-            RemoteMatch::ServerHeader {
-                server,
-                host_positions,
-            } => self.render_server_header(*server, host_positions),
-            RemoteMatch::AddServer => {
-                Some(self.render_action_item(ix, IconName::Plus, "Connect SSH Server", selected))
-            }
-            RemoteMatch::AddDevContainer => {
-                Some(self.render_action_item(ix, IconName::Plus, "Connect Dev Container", selected))
-            }
-            RemoteMatch::AddWsl => {
-                Some(self.render_action_item(ix, IconName::Plus, "Add WSL Distro", selected))
-            }
-            RemoteMatch::OpenFolder { .. } => {
-                Some(self.render_action_item(ix, IconName::Plus, "Open Folder", selected))
-            }
-            RemoteMatch::ViewServerOptions { .. } => Some(self.render_action_item(
-                ix,
-                IconName::Settings,
-                "View Server Options",
-                selected,
-            )),
-            RemoteMatch::Project {
-                server,
-                project,
-                positions,
-            } => {
-                let server_entry = self.state.servers.get(*server)?;
-                let RemoteEntry::Project {
-                    projects, index, ..
-                } = server_entry
-                else {
-                    return None;
-                };
-                let project_entry = projects.get(*project)?;
-                let server_ix = *index;
-                let remote_project = project_entry.project.clone();
-                let paths = remote_project.paths.clone();
-                let remote_server_projects = self.remote_server_projects.clone();
-
-                Some(
-                    ListItem::new(("remote-project", ix))
-                        .toggle_state(selected)
-                        .inset(true)
-                        .spacing(ui::ListItemSpacing::Sparse)
-                        .start_slot(
-                            Icon::new(IconName::Folder)
-                                .color(Color::Muted)
-                                .size(IconSize::Small),
-                        )
-                        .child(
-                            HighlightedLabel::new(paths.join(", "), positions.clone())
-                                .truncate_start(),
-                        )
-                        .tooltip(Tooltip::text(paths.join("\n")))
-                        .end_slot(
-                            div().mr_2().child(
-                                IconButton::new("remove-remote-project", IconName::Trash)
-                                    .icon_size(IconSize::Small)
-                                    .shape(IconButtonShape::Square)
-                                    .size(ButtonSize::Large)
-                                    .tooltip(Tooltip::text("Delete Remote Project"))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        let remote_project = remote_project.clone();
-                                        remote_server_projects
-                                            .update(cx, |this, cx| {
-                                                this.delete_remote_project(
-                                                    server_ix,
-                                                    &remote_project,
-                                                    cx,
-                                                );
-                                            })
-                                            .ok();
-                                    })),
-                            ),
-                        )
-                        .show_end_slot_on_hover()
-                        .into_any_element(),
-                )
-            }
-        }
-    }
-
-    fn render_footer(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) -> Option<AnyElement> {
-        let is_project_selected = matches!(
-            self.matches.get(self.selected_index),
-            Some(RemoteMatch::Project { .. })
-        );
-
-        let confirm_button = |label: SharedString| {
-            Button::new("select", label)
-                .key_binding(KeyBinding::for_action(&menu::Confirm, cx))
-                .on_click(|_, window, cx| window.dispatch_action(menu::Confirm.boxed_clone(), cx))
-        };
-
-        let buttons = if is_project_selected {
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new("open_new_window", "New Window")
-                        .key_binding(KeyBinding::for_action(&menu::SecondaryConfirm, cx))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
-                        }),
-                )
-                .child(confirm_button("Open".into()))
-                .into_any_element()
-        } else {
-            confirm_button("Select".into()).into_any_element()
-        };
-
-        Some(
-            h_flex()
-                .w_full()
-                .p_1p5()
-                .justify_end()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(buttons)
-                .into_any(),
-        )
     }
 }
 
@@ -1488,20 +981,17 @@ impl RemoteServerProjects {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let remote_server_projects = cx.weak_entity();
-        // The modal is constructed inside a `workspace.update`, so the workspace
-        // entity can't be read here; start with conservative defaults and refresh
-        // the real flags via `defer_in` once construction completes.
-        let default_picker = cx.new(|cx| {
-            let delegate = RemoteServerPickerDelegate::new(
-                remote_server_projects,
-                &BTreeSet::new(),
-                false,
-                true,
-                cx,
-            );
-            Picker::list(delegate, window, cx).embedded()
+        let query_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Filter folders, type a path, or search all servers…", window, cx);
+            editor
         });
+        let query_subscription =
+            cx.subscribe_in(&query_editor, window, |this, _, event: &EditorEvent, _, cx| {
+                if let EditorEvent::BufferEdited = event {
+                    this.query_changed(cx);
+                }
+            });
         let mut read_ssh_config = RemoteSettings::get_global(cx).read_ssh_config;
         let ssh_config_updates = if read_ssh_config {
             spawn_ssh_config_watch(fs.clone(), cx)
@@ -1509,8 +999,9 @@ impl RemoteServerProjects {
             Task::ready(())
         };
 
-        let settings_subscription =
-            cx.observe_global_in::<SettingsStore>(window, move |recent_projects, window, cx| {
+        let settings_subscription = cx.observe_global_in::<SettingsStore>(window, {
+            let fs = fs.clone();
+            move |recent_projects, window, cx| {
                 let new_read_ssh_config = RemoteSettings::get_global(cx).read_ssh_config;
                 if read_ssh_config != new_read_ssh_config {
                     read_ssh_config = new_read_ssh_config;
@@ -1521,29 +1012,77 @@ impl RemoteServerProjects {
                         recent_projects.ssh_config_updates = Task::ready(());
                     }
                 }
-                recent_projects.refresh_default_picker(window, cx);
-            });
-
-        let dismiss_subscription = cx.subscribe(&default_picker, |_, _, _, cx| {
-            cx.emit(DismissEvent);
+                recent_projects.refresh_open_projects(window, cx);
+                recent_projects.refresh_servers(cx);
+            }
         });
 
+        let workspace_db = WorkspaceDb::global(cx);
+        let recent_times_task = cx.spawn(async move |this, cx| {
+            let Some(recents) = workspace_db
+                .recent_project_workspaces_ungrouped(fs.as_ref())
+                .await
+                .log_err()
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                for recent in recents {
+                    let SerializedWorkspaceLocation::Remote(options) = recent.location else {
+                        continue;
+                    };
+                    let paths = recent
+                        .paths
+                        .paths()
+                        .iter()
+                        .map(|path| browser::normalize_path(&path.to_string_lossy()))
+                        .collect();
+                    let key = (server_key_for_options(&options), paths);
+                    let newest = this.recent_times.entry(key).or_insert(recent.timestamp);
+                    *newest = (*newest).max(recent.timestamp);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+
+        // The modal is constructed inside a `workspace.update`, so the workspace
+        // entity can't be read here; finish the setup once construction completes.
         cx.defer_in(window, |this, window, cx| {
-            this.refresh_default_picker(window, cx);
+            this.normalize_saved_projects(cx);
+            this.refresh_open_projects(window, cx);
+            this.refresh_servers(cx);
+            this.select_initial_server(window, cx);
         });
 
         Self {
             mode,
             focus_handle,
-            default_picker,
             workspace,
             retained_connections: Vec::new(),
             ssh_config_updates,
             ssh_config_servers: BTreeSet::new(),
             create_new_window,
             dev_container_picker: None,
-            _subscriptions: vec![settings_subscription, dismiss_subscription],
+            _subscriptions: vec![settings_subscription, query_subscription],
             allow_dismissal: true,
+            query_editor,
+            state: DefaultState::new(&BTreeSet::new(), cx),
+            selected_server: 0,
+            pane_focus: PaneFocus::Projects,
+            selected_row: 0,
+            selected_paths: None,
+            browsers: HashMap::default(),
+            cache: ListingCache::load(),
+            recent_times: HashMap::default(),
+            new_folder: None,
+            list_scroll_handle: ScrollHandle::new(),
+            window_handle: window.window_handle(),
+            open_projects: Vec::new(),
+            filter_task: Task::ready(()),
+            auto_connect_task: Task::ready(()),
+            pending_select_key: None,
+            _recent_times_task: recent_times_task,
         }
     }
 
@@ -1608,6 +1147,9 @@ impl RemoteServerProjects {
             )
         });
 
+        // The dialog shows it on its project, where it holds the keys while
+        // the host asks (see `RemoteConnectionPrompt::holds_the_keys`).
+        ssh_prompt.update(cx, |prompt, _| prompt.show_on(self.workspace.clone()));
         let connection = connect(
             ConnectionIdentifier::setup(),
             RemoteConnectionOptions::Ssh(connection_options.clone()),
@@ -1683,6 +1225,9 @@ impl RemoteServerProjects {
                 cx,
             )
         });
+        // The dialog shows it on its project, where it holds the keys while
+        // the host asks (see `RemoteConnectionPrompt::holds_the_keys`).
+        prompt.update(cx, |prompt, _| prompt.show_on(self.workspace.clone()));
         let connection = connect(
             ConnectionIdentifier::setup(),
             connection_options.clone().into(),
@@ -1796,6 +1341,8 @@ impl RemoteServerProjects {
                     return;
                 };
                 let prompt = modal.read(cx).prompt.clone();
+                let shows_on = cx.weak_entity();
+                prompt.update(cx, |prompt, _| prompt.show_on(shows_on));
 
                 let connect = connect(
                     ConnectionIdentifier::setup(),
@@ -1879,7 +1426,8 @@ impl RemoteServerProjects {
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         match &self.mode {
-            Mode::Default | Mode::ViewServerOptions(_) => {}
+            Mode::Default => self.confirm_default(false, window, cx),
+            Mode::ViewServerOptions(_) => {}
             Mode::ProjectPicker(_) => {}
             Mode::CreateRemoteServer(state) => {
                 if let Some(prompt) = state.ssh_prompt.as_ref() {
@@ -1917,7 +1465,18 @@ impl RemoteServerProjects {
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         match &self.mode {
             Mode::Default => {
-                cx.emit(DismissEvent);
+                if self.new_folder.take().is_some() {
+                    self.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                } else if self.cancel_prompted_connection(cx) {
+                    self.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                } else if !self.query_editor.read(cx).text(cx).is_empty() {
+                    self.query_editor
+                        .update(cx, |editor, cx| editor.clear(window, cx));
+                } else {
+                    cx.emit(DismissEvent);
+                }
             }
             Mode::CreateRemoteServer(state) if state.ssh_prompt.is_some() => {
                 let new_state = CreateRemoteServer::new(window, cx);
@@ -1944,8 +1503,6 @@ impl RemoteServerProjects {
         }
     }
 
-    /// Rebuilds the default picker's data from the latest settings/ssh-config
-    /// and re-applies the current filter query.
     fn workspace_flags(workspace: &WeakEntity<Workspace>, cx: &App) -> (bool, bool) {
         let has_open_project = workspace
             .upgrade()
@@ -1966,15 +1523,37 @@ impl RemoteServerProjects {
         (has_open_project, is_local)
     }
 
-    fn refresh_default_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ssh_config_servers = self.ssh_config_servers.clone();
-        let (has_open_project, is_local) = Self::workspace_flags(&self.workspace, cx);
-        self.default_picker.update(cx, |picker, cx| {
-            picker
-                .delegate
-                .reload(&ssh_config_servers, has_open_project, is_local, cx);
-            picker.refresh(window, cx);
-        });
+    /// Rebuilds the server list from the latest settings and ssh config while
+    /// keeping the selected server, then lists its folder if that is missing.
+    fn refresh_servers(&mut self, cx: &mut Context<Self>) {
+        let previous_key = self.selected_server_key();
+        self.state = DefaultState::new(&self.ssh_config_servers, cx);
+        self.state.filter_sync(&self.query(cx));
+        if let Some(key) = self.pending_select_key.clone()
+            && let Some(ix) = self
+                .state
+                .servers
+                .iter()
+                .position(|server| server_key(server) == key)
+        {
+            self.pending_select_key = None;
+            self.selected_server = ix;
+            self.selected_row = 0;
+        } else if let Some(key) = previous_key
+            && let Some(ix) = self
+                .state
+                .servers
+                .iter()
+                .position(|server| server_key(server) == key)
+        {
+            self.selected_server = ix;
+        }
+        self.selected_server = self
+            .selected_server
+            .min(self.state.servers.len().saturating_sub(1));
+        self.ensure_listing(cx);
+        self.ensure_row_selection(cx);
+        cx.notify();
     }
 
     /// Opens a saved remote project, mirroring whether a new window should be
@@ -2121,6 +1700,7 @@ impl RemoteServerProjects {
         connection_options: remote::SshConnectionOptions,
         cx: &mut Context<Self>,
     ) {
+        self.pending_select_key = Some(connection_options.connection_string());
         self.update_settings_file(cx, move |setting, _| {
             setting
                 .ssh_connections
@@ -2131,6 +1711,7 @@ impl RemoteServerProjects {
                     port: connection_options.port,
                     projects: BTreeSet::new(),
                     nickname: None,
+                    projects_root: None,
                     args: connection_options.args.unwrap_or_default(),
                     upload_binary_over_ssh: None,
                     port_forwards: connection_options.port_forwards,
@@ -2940,18 +2521,6 @@ impl RemoteServerProjects {
             )
     }
 
-    fn render_default(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        v_flex()
-            .min_h(rems(20.))
-            .size_full()
-            .child(self.default_picker.clone())
-            .into_any_element()
-    }
-
     fn create_host_from_ssh_config(
         &mut self,
         ssh_config_host: &SharedString,
@@ -2970,6 +2539,2686 @@ impl RemoteServerProjects {
         SshServerIndex(new_ix)
     }
 }
+
+actions!(
+    remote_servers,
+    [
+        /// Creates a folder in the directory shown in the remote projects window.
+        NewFolder,
+        /// Lists the directory shown in the remote projects window again.
+        RefreshListing,
+        /// Moves keyboard focus between the server list and the project list.
+        TogglePane,
+        /// Makes the folder shown in the remote projects window the one it
+        /// starts in for this server.
+        MakeDefaultFolder,
+        /// Deletes the character before the cursor in the search box, or
+        /// shows the parent folder when the box is empty.
+        DeleteOrGoUp
+    ]
+);
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PaneFocus {
+    Servers,
+    Projects,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMarker {
+    Closed,
+    OpenHere,
+    OpenElsewhere,
+}
+
+struct OpenProject {
+    key: String,
+    paths: Vec<String>,
+    in_this_window: bool,
+}
+
+#[derive(Clone)]
+struct EntryRow {
+    server: usize,
+    saved: Option<usize>,
+    name: SharedString,
+    detail: SharedString,
+    paths: Vec<String>,
+    last_opened: Option<DateTime<Utc>>,
+    open_in: OpenMarker,
+    can_enter: bool,
+    /// The first row inside a folder, which opens that folder itself.
+    this_folder: bool,
+    highlights: Vec<usize>,
+    server_label: Option<SharedString>,
+}
+
+enum Row {
+    Section {
+        title: SharedString,
+        meta: Option<SharedString>,
+    },
+    Entry(EntryRow),
+    ServerHit {
+        server: usize,
+        highlights: Vec<usize>,
+    },
+    Connect,
+    Status(SharedString),
+    Note(SharedString),
+    Error(SharedString),
+    Prompt(Entity<RemoteConnectionPrompt>),
+    NewFolder(Entity<Editor>),
+}
+
+/// A query that starts like a path browses that folder: `dir` is listed and
+/// `last`, the text after the final separator, filters it.
+struct PathQuery {
+    dir: String,
+    last: String,
+}
+
+fn is_drive_path(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(drive), Some(':'), Some('/' | '\\')) if drive.is_ascii_alphabetic()
+    )
+}
+
+impl Row {
+    fn is_selectable(&self) -> bool {
+        matches!(self, Row::Entry(_) | Row::Connect | Row::ServerHit { .. })
+    }
+}
+
+fn server_key_for_options(options: &RemoteConnectionOptions) -> String {
+    match options {
+        RemoteConnectionOptions::Ssh(options) => options.connection_string(),
+        RemoteConnectionOptions::Wsl(options) => format!("wsl:{}", options.distro_name),
+        RemoteConnectionOptions::Docker(options) => format!("docker:{}", options.name),
+        #[cfg(any(test, feature = "test-support"))]
+        RemoteConnectionOptions::Mock(options) => format!("mock-{}", options.id),
+    }
+}
+
+fn server_key(entry: &RemoteEntry) -> String {
+    server_key_for_options(&entry.connection().into_owned().into())
+}
+
+fn ssh_options(entry: &RemoteEntry) -> Option<SshConnectionOptions> {
+    match entry.connection().into_owned().into() {
+        RemoteConnectionOptions::Ssh(options) => Some(options),
+        _ => None,
+    }
+}
+
+fn root_setting(entry: &RemoteEntry) -> Option<String> {
+    match entry {
+        RemoteEntry::Project {
+            connection: Connection::Ssh(connection),
+            ..
+        } => connection.projects_root.clone(),
+        _ => None,
+    }
+}
+
+fn saved_projects(entry: &RemoteEntry) -> &[ProjectEntry] {
+    match entry {
+        RemoteEntry::Project { projects, .. } => projects,
+        RemoteEntry::SshConfig { .. } => &[],
+    }
+}
+
+impl RemoteServerProjects {
+    fn query(&self, cx: &App) -> String {
+        self.query_editor.read(cx).text(cx).trim().to_string()
+    }
+
+    fn selected_entry(&self) -> Option<&RemoteEntry> {
+        self.state.servers.get(self.selected_server)
+    }
+
+    fn selected_server_key(&self) -> Option<String> {
+        self.selected_entry().map(server_key)
+    }
+
+    fn home_dir(&self, key: &str) -> Option<String> {
+        self.cache.server(key).and_then(|cache| cache.home.clone())
+    }
+
+    fn resolved_root(&self, entry: &RemoteEntry) -> Option<String> {
+        let home = self.home_dir(&server_key(entry));
+        browser::resolve_root(root_setting(entry).as_deref(), home.as_deref())
+    }
+
+    /// The directory the right pane lists: the folder the user entered, or the root.
+    fn listing_dir(&self, entry: &RemoteEntry) -> Option<String> {
+        self.browsers
+            .get(&server_key(entry))
+            .and_then(|browser| browser.current_dir.clone())
+            .or_else(|| self.resolved_root(entry))
+    }
+
+    /// The typed query as a folder to browse, when it starts with `~`, `/`
+    /// or a drive letter on an SSH server.
+    fn path_query(&self, cx: &App) -> Option<PathQuery> {
+        let entry = self.selected_entry()?;
+        ssh_options(entry)?;
+        let query = self.query(cx);
+        let expanded = if let Some(rest) = query.strip_prefix('~') {
+            let home = self.home_dir(&server_key(entry))?;
+            if rest.is_empty() {
+                return Some(PathQuery {
+                    dir: home,
+                    last: String::new(),
+                });
+            }
+            // Windows homes use backslashes even when `~/` was typed.
+            let sep = browser::separator(&home);
+            format!("{home}{}", rest.replace(['/', '\\'], &sep.to_string()))
+        } else if query.starts_with('/') || is_drive_path(&query) {
+            query
+        } else {
+            return None;
+        };
+        let cut = expanded.rfind(['/', '\\'])?;
+        let (dir, last) = expanded.split_at(cut);
+        let mut last = last.chars();
+        let sep = last.next()?;
+        let dir = if dir.is_empty() || dir.ends_with(':') {
+            // `/name` lists the filesystem root, `C:\name` the drive.
+            format!("{dir}{sep}")
+        } else {
+            dir.to_string()
+        };
+        Some(PathQuery {
+            dir: browser::normalize_path(&dir),
+            last: last.as_str().to_string(),
+        })
+    }
+
+    /// The folder the right pane shows: the typed path, the folder the user
+    /// went to, or the root.
+    fn shown_dir(&self, cx: &App) -> Option<String> {
+        if let Some(path_query) = self.path_query(cx) {
+            return Some(path_query.dir);
+        }
+        self.listing_dir(self.selected_entry()?)
+    }
+
+    fn caret_at_end_of_query(&self, cx: &mut App) -> bool {
+        self.query_editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            let head = editor
+                .selections
+                .newest::<MultiBufferOffset>(&snapshot)
+                .head();
+            head == editor.buffer().read(cx).len(cx)
+        })
+    }
+
+    fn last_opened(&self, key: &str, paths: &[String]) -> Option<DateTime<Utc>> {
+        self.recent_times
+            .get(&(key.to_string(), paths.to_vec()))
+            .copied()
+    }
+
+    /// The current window is taken out of the app while it updates, so its
+    /// root comes from `window`; other windows are read through their handles.
+    fn refresh_open_projects(&mut self, window: &Window, cx: &App) {
+        self.open_projects.clear();
+        if let Some(Some(root)) = window.root::<MultiWorkspace>() {
+            Self::collect_open_projects(
+                &mut self.open_projects,
+                root.read(cx),
+                true,
+                cx,
+            );
+        }
+        for other in cx.windows() {
+            let Some(other) = other.downcast::<MultiWorkspace>() else {
+                continue;
+            };
+            let handle: AnyWindowHandle = other.into();
+            if handle == self.window_handle {
+                continue;
+            }
+            if let Ok(multi_workspace) = other.read(cx) {
+                Self::collect_open_projects(&mut self.open_projects, multi_workspace, false, cx);
+            }
+        }
+    }
+
+    fn collect_open_projects(
+        open_projects: &mut Vec<OpenProject>,
+        multi_workspace: &MultiWorkspace,
+        in_this_window: bool,
+        cx: &App,
+    ) {
+        for workspace in multi_workspace.workspaces() {
+            let workspace = workspace.read(cx);
+            let Some(options) = workspace.project().read(cx).remote_connection_options(cx) else {
+                continue;
+            };
+            let mut paths: Vec<String> = workspace
+                .root_paths(cx)
+                .iter()
+                .map(|path| browser::normalize_path(&path.to_string_lossy()))
+                .collect();
+            paths.sort();
+            open_projects.push(OpenProject {
+                key: server_key_for_options(&options),
+                paths,
+                in_this_window,
+            });
+        }
+    }
+
+    fn open_marker(&self, key: &str, paths: &[String]) -> OpenMarker {
+        let mut wanted = paths.to_vec();
+        wanted.sort();
+        match self
+            .open_projects
+            .iter()
+            .find(|open| open.key == key && open.paths == wanted)
+        {
+            Some(open) if open.in_this_window => OpenMarker::OpenHere,
+            Some(_) => OpenMarker::OpenElsewhere,
+            None => OpenMarker::Closed,
+        }
+    }
+
+    fn server_has_open_project(&self, key: &str) -> bool {
+        self.open_projects.iter().any(|open| open.key == key)
+    }
+
+    fn rows(&self, cx: &App) -> Vec<Row> {
+        let Some(entry) = self.selected_entry() else {
+            return Vec::new();
+        };
+        if let Some(path_query) = self.path_query(cx) {
+            return self.path_rows(entry, &path_query, cx);
+        }
+        let query = self.query(cx);
+        if !query.is_empty() {
+            return self.search_rows(entry, &query);
+        }
+        let key = server_key(entry);
+        let options: RemoteConnectionOptions = entry.connection().into_owned().into();
+        let is_ssh = matches!(options, RemoteConnectionOptions::Ssh(_));
+        let saved = saved_projects(entry);
+        let home = self.home_dir(&key);
+        let root = self.resolved_root(entry);
+        let browser = self.browsers.get(&key);
+
+        let saved_row = |project_ix: usize, project: &RemoteProject, detail: String| {
+            self.saved_row(&key, is_ssh, project_ix, project, detail)
+        };
+        let saved_path = |project: &RemoteProject| -> Option<String> {
+            match project.paths.as_slice() {
+                [path] => Some(browser::normalize_path(path)),
+                _ => None,
+            }
+        };
+        let by_recency = |a: &EntryRow, b: &EntryRow| {
+            b.last_opened
+                .cmp(&a.last_opened)
+                .then_with(|| a.name.cmp(&b.name))
+        };
+
+        let mut rows = Vec::new();
+
+        if let Some(dir) = browser.and_then(|browser| browser.current_dir.clone()) {
+            rows.push(Row::Entry(EntryRow {
+                can_enter: false,
+                this_folder: true,
+                ..self.folder_row(&key, saved, dir.clone())
+            }));
+            if let Some(editor) = &self.new_folder {
+                rows.push(Row::NewFolder(editor.clone()));
+            }
+            self.push_listing_rows(&mut rows, &key, &dir, saved, false, "", browser, cx);
+            return rows;
+        }
+
+        let mut recent = Vec::new();
+        let mut elsewhere = Vec::new();
+        for (project_ix, project) in saved.iter().enumerate() {
+            let project = &project.project;
+            let path = saved_path(project);
+            match (&root, &path) {
+                (Some(root), Some(path)) if path == root => {
+                    recent.push(saved_row(project_ix, project, String::new()));
+                }
+                (Some(root), Some(path)) if browser::is_under(root, path) => {
+                    // A folder right inside the root needs no path next to its name.
+                    let relative = browser::relative_to(root, path)
+                        .filter(|relative| relative.contains(['/', '\\']))
+                        .unwrap_or("")
+                        .to_string();
+                    recent.push(saved_row(project_ix, project, relative));
+                }
+                (Some(_), _) => {
+                    let detail = match &path {
+                        Some(path) if home.as_deref() == Some(path.as_str()) => path.clone(),
+                        Some(path) => browser::display_with_home(path, home.as_deref()),
+                        None => project.paths.join(", "),
+                    };
+                    elsewhere.push(saved_row(project_ix, project, detail));
+                }
+                (None, _) => {
+                    let detail = match &path {
+                        Some(path) => browser::display_with_home(path, home.as_deref()),
+                        None => project.paths.join(", "),
+                    };
+                    recent.push(saved_row(project_ix, project, detail));
+                }
+            }
+        }
+        recent.sort_by(by_recency);
+        elsewhere.sort_by(by_recency);
+
+        if !recent.is_empty() {
+            let meta = root
+                .as_deref()
+                .map(|root| format!("under {}", browser::display_with_home(root, home.as_deref())));
+            rows.push(Row::Section {
+                title: "Recent".into(),
+                meta: meta.map(SharedString::from),
+            });
+            rows.extend(recent.into_iter().map(Row::Entry));
+        }
+
+        if is_ssh {
+            let title = match &root {
+                Some(root) => format!(
+                    "Folders in {}",
+                    browser::display_with_home(root, home.as_deref())
+                ),
+                None => "Folders".to_string(),
+            };
+            let meta = root
+                .as_deref()
+                .and_then(|root| self.cache.server(&key)?.dirs.get(root))
+                .map(|cached| SharedString::from(browser::listed_ago(cached.listed_at)));
+            rows.push(Row::Section {
+                title: title.into(),
+                meta,
+            });
+            if let Some(editor) = &self.new_folder {
+                rows.push(Row::NewFolder(editor.clone()));
+            }
+            match &root {
+                Some(root) => {
+                    self.push_listing_rows(&mut rows, &key, root, saved, true, "", browser, cx)
+                }
+                None => {
+                    self.push_connection_rows(&mut rows, browser, cx);
+                    if browser.is_none_or(|browser| {
+                        matches!(browser.status, ConnectionStatus::NotConnected)
+                    }) {
+                        rows.push(Row::Connect);
+                    }
+                }
+            }
+        }
+
+        if !elsewhere.is_empty() {
+            rows.push(Row::Section {
+                title: format!("Elsewhere on {}", entry.display_host()).into(),
+                meta: None,
+            });
+            rows.extend(elsewhere.into_iter().map(Row::Entry));
+        }
+        rows
+    }
+
+    fn saved_row(
+        &self,
+        key: &str,
+        is_ssh: bool,
+        project_ix: usize,
+        project: &RemoteProject,
+        detail: String,
+    ) -> EntryRow {
+        let paths: Vec<String> = project
+            .paths
+            .iter()
+            .map(|path| browser::normalize_path(path))
+            .collect();
+        let name = paths
+            .iter()
+            .map(|path| browser::file_name(path).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        EntryRow {
+            server: self.selected_server,
+            saved: Some(project_ix),
+            name: name.into(),
+            detail: detail.into(),
+            last_opened: self.last_opened(key, &paths),
+            open_in: self.open_marker(key, &paths),
+            can_enter: is_ssh && paths.len() == 1,
+            this_folder: false,
+            paths,
+            highlights: Vec::new(),
+            server_label: None,
+        }
+    }
+
+    /// A row for a folder of the selected server, marked as saved when it is
+    /// one of the server's projects.
+    fn folder_row(&self, key: &str, saved: &[ProjectEntry], path: String) -> EntryRow {
+        let saved_ix = saved.iter().position(|project| {
+            matches!(project.project.paths.as_slice(), [saved] if browser::normalize_path(saved) == path)
+        });
+        let name = browser::file_name(&path).to_string();
+        let paths = vec![path];
+        EntryRow {
+            server: self.selected_server,
+            saved: saved_ix,
+            name: name.into(),
+            detail: SharedString::default(),
+            last_opened: self.last_opened(key, &paths),
+            open_in: self.open_marker(key, &paths),
+            can_enter: true,
+            this_folder: false,
+            paths,
+            highlights: Vec::new(),
+            server_label: None,
+        }
+    }
+
+    /// Rows for the folders of `dir` that match `filter`: the cached listing,
+    /// with saved projects shown as such, plus the connection state when
+    /// nothing is cached yet.
+    fn push_listing_rows(
+        &self,
+        rows: &mut Vec<Row>,
+        key: &str,
+        dir: &str,
+        saved: &[ProjectEntry],
+        skip_saved: bool,
+        filter: &str,
+        browser: Option<&ServerBrowser>,
+        cx: &App,
+    ) {
+        self.push_connection_rows(rows, browser, cx);
+        if let Some(error) = browser.and_then(|browser| browser.listing_error.clone()) {
+            rows.push(Row::Error(error.into()));
+        }
+        let cached = self.cache.server(key).and_then(|cache| cache.dirs.get(dir));
+        let not_connected =
+            browser.is_none_or(|browser| matches!(browser.status, ConnectionStatus::NotConnected));
+        let Some(cached) = cached else {
+            if not_connected {
+                rows.push(Row::Connect);
+            } else if browser.is_some_and(|browser| browser.listing_task.is_some()) {
+                rows.push(Row::Status("Listing folders…".into()));
+            }
+            return;
+        };
+        // A server that asks for a password or a host key doesn't connect on
+        // its own, so its cached folders come with a way to connect.
+        if not_connected && self.cache.server(key).is_some_and(|cache| cache.needs_prompt) {
+            rows.push(Row::Connect);
+        }
+        let matches: Vec<(usize, Vec<usize>)> = if filter.is_empty() {
+            (0..cached.folders.len()).map(|ix| (ix, Vec::new())).collect()
+        } else {
+            filter::match_names(cached.folders.iter().map(String::as_str), filter)
+        };
+        if cached.folders.is_empty() {
+            rows.push(Row::Note("No folders here".into()));
+        } else if matches.is_empty() {
+            rows.push(Row::Note("No folder here matches".into()));
+        }
+        for (ix, highlights) in matches {
+            let Some(folder) = cached.folders.get(ix) else {
+                continue;
+            };
+            let row = self.folder_row(key, saved, browser::join(dir, folder));
+            if skip_saved && row.saved.is_some() {
+                continue;
+            }
+            rows.push(Row::Entry(EntryRow { highlights, ..row }));
+        }
+    }
+
+    fn push_connection_rows(
+        &self,
+        rows: &mut Vec<Row>,
+        browser: Option<&ServerBrowser>,
+        cx: &App,
+    ) {
+        match browser.map(|browser| &browser.status) {
+            Some(ConnectionStatus::Connecting { prompt, .. }) => {
+                let state = prompt.read(cx);
+                if state.is_prompting() || state.status_message().is_some() {
+                    rows.push(Row::Prompt(prompt.clone()));
+                } else {
+                    rows.push(Row::Status("Connecting…".into()));
+                }
+            }
+            Some(ConnectionStatus::Failed(error)) => {
+                rows.push(Row::Error(error.clone().into()));
+                rows.push(Row::Connect);
+            }
+            _ => {}
+        }
+    }
+
+    /// Rows for a typed path: the folder itself while nothing follows the
+    /// last separator, then its folders that match the rest.
+    fn path_rows(&self, entry: &RemoteEntry, path_query: &PathQuery, cx: &App) -> Vec<Row> {
+        let key = server_key(entry);
+        let saved = saved_projects(entry);
+        let browser = self.browsers.get(&key);
+        let mut rows = Vec::new();
+        // A folder that couldn't be listed, as one that doesn't exist, isn't
+        // offered to open, which would also save it as a project.
+        let unlisted = browser.is_some_and(|browser| {
+            browser.listing_error.is_some() && browser.listing_task.is_none()
+        }) && self
+            .cache
+            .server(&key)
+            .is_none_or(|cache| !cache.dirs.contains_key(&path_query.dir));
+        if path_query.last.is_empty() && !unlisted {
+            rows.push(Row::Entry(EntryRow {
+                can_enter: false,
+                this_folder: true,
+                ..self.folder_row(&key, saved, path_query.dir.clone())
+            }));
+        }
+        self.push_listing_rows(
+            &mut rows,
+            &key,
+            &path_query.dir,
+            saved,
+            false,
+            &path_query.last,
+            browser,
+            cx,
+        );
+        rows
+    }
+
+    /// Rows for a typed query: the folders of the shown directory, then the
+    /// saved projects and earlier listed folders elsewhere on this server,
+    /// then the saved projects of the other servers.
+    fn search_rows(&self, entry: &RemoteEntry, query: &str) -> Vec<Row> {
+        const ELSEWHERE_LIMIT: usize = 8;
+        let key = server_key(entry);
+        let saved = saved_projects(entry);
+        let is_ssh = ssh_options(entry).is_some();
+        let home = self.home_dir(&key);
+        let server_cache = self.cache.server(&key);
+        let shown_dir = self.listing_dir(entry).filter(|_| is_ssh);
+        let mut rows = Vec::new();
+        let mut seen: HashSet<String> = HashSet::default();
+
+        if let Some(dir) = &shown_dir
+            && let Some(cached) = server_cache.and_then(|cache| cache.dirs.get(dir))
+        {
+            let matches = filter::match_names(cached.folders.iter().map(String::as_str), query);
+            let dir_name = if home.as_deref() == Some(dir.as_str()) {
+                "~"
+            } else {
+                browser::file_name(dir)
+            };
+            rows.push(Row::Section {
+                title: format!("In {dir_name}").into(),
+                meta: Some(
+                    format!("{} of {} folders", matches.len(), cached.folders.len()).into(),
+                ),
+            });
+            if matches.is_empty() {
+                rows.push(Row::Note("No folder here matches".into()));
+            }
+            for (ix, highlights) in matches {
+                let Some(folder) = cached.folders.get(ix) else {
+                    continue;
+                };
+                let path = browser::join(dir, folder);
+                seen.insert(path.clone());
+                rows.push(Row::Entry(EntryRow {
+                    highlights,
+                    ..self.folder_row(&key, saved, path)
+                }));
+            }
+        }
+
+        let mut candidates = Vec::new();
+        for (project_ix, project) in saved.iter().enumerate() {
+            let row = self.saved_row(&key, is_ssh, project_ix, &project.project, String::new());
+            if row.paths.iter().any(|path| seen.contains(path)) {
+                continue;
+            }
+            seen.extend(row.paths.iter().cloned());
+            let detail = match row.paths.as_slice() {
+                [path] => browser::parent(path)
+                    .map(|parent| browser::display_with_home(&parent, home.as_deref()))
+                    .unwrap_or_default(),
+                paths => paths.join(", "),
+            };
+            candidates.push(EntryRow {
+                detail: detail.into(),
+                ..row
+            });
+        }
+        if is_ssh && let Some(server_cache) = server_cache {
+            for (dir, cached) in &server_cache.dirs {
+                if shown_dir.as_ref() == Some(dir) {
+                    continue;
+                }
+                for folder in &cached.folders {
+                    let path = browser::join(dir, folder);
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    candidates.push(EntryRow {
+                        detail: browser::display_with_home(dir, home.as_deref()).into(),
+                        ..self.folder_row(&key, saved, path)
+                    });
+                }
+            }
+        }
+        let elsewhere = filter::match_names(candidates.iter().map(|row| row.name.as_ref()), query);
+        if !elsewhere.is_empty() {
+            rows.push(Row::Section {
+                title: format!("Elsewhere on {}", entry.display_host()).into(),
+                meta: None,
+            });
+            for (ix, highlights) in elsewhere.into_iter().take(ELSEWHERE_LIMIT) {
+                if let Some(row) = candidates.get(ix) {
+                    rows.push(Row::Entry(EntryRow {
+                        highlights,
+                        ..row.clone()
+                    }));
+                }
+            }
+        }
+
+        let mut others = Vec::new();
+        for filtered in self.state.filtered_servers.iter().flatten() {
+            if filtered.server_index == self.selected_server {
+                continue;
+            }
+            let Some(other) = self.state.servers.get(filtered.server_index) else {
+                continue;
+            };
+            if filtered.project_matches.is_empty() {
+                others.push(Row::ServerHit {
+                    server: filtered.server_index,
+                    highlights: filtered.host_positions.clone(),
+                });
+                continue;
+            }
+            let other_key = server_key(other);
+            let other_saved = saved_projects(other);
+            for project_match in &filtered.project_matches {
+                let Some(project) = other_saved.get(project_match.project_index) else {
+                    continue;
+                };
+                let paths: Vec<String> = project
+                    .project
+                    .paths
+                    .iter()
+                    .map(|path| browser::normalize_path(path))
+                    .collect();
+                others.push(Row::Entry(EntryRow {
+                    server: filtered.server_index,
+                    saved: Some(project_match.project_index),
+                    name: project.project.paths.join(", ").into(),
+                    detail: SharedString::default(),
+                    last_opened: self.last_opened(&other_key, &paths),
+                    open_in: self.open_marker(&other_key, &paths),
+                    can_enter: false,
+                    this_folder: false,
+                    paths,
+                    highlights: project_match.path_positions.clone(),
+                    server_label: Some(other.display_host().to_string().into()),
+                }));
+            }
+        }
+        if !others.is_empty() {
+            rows.push(Row::Section {
+                title: "Saved projects on other servers".into(),
+                meta: None,
+            });
+            rows.extend(others);
+        }
+        if rows.is_empty() {
+            rows.push(Row::Section {
+                title: "No matches".into(),
+                meta: None,
+            });
+        }
+        rows
+    }
+
+    fn ensure_row_selection(&mut self, cx: &App) {
+        let rows = self.rows(cx);
+        if let Some(paths) = &self.selected_paths
+            && let Some(ix) = rows
+                .iter()
+                .position(|row| matches!(row, Row::Entry(entry) if entry.paths == *paths))
+        {
+            self.selected_row = ix;
+            return;
+        }
+        if !rows.get(self.selected_row).is_some_and(Row::is_selectable) {
+            self.selected_row = rows.iter().position(Row::is_selectable).unwrap_or(0);
+        }
+        // A wanted entry that is still being listed stays wanted, so the
+        // selection moves to it once the listing arrives.
+        if self.selected_paths.is_none() {
+            self.remember_selection(&rows);
+        }
+    }
+
+    fn remember_selection(&mut self, rows: &[Row]) {
+        self.selected_paths = match rows.get(self.selected_row) {
+            Some(Row::Entry(entry)) => Some(entry.paths.clone()),
+            _ => None,
+        };
+    }
+
+    fn move_row(&mut self, delta: isize, cx: &App) {
+        let rows = self.rows(cx);
+        let selectable: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_selectable())
+            .map(|(ix, _)| ix)
+            .collect();
+        if selectable.is_empty() {
+            return;
+        }
+        let position = selectable
+            .iter()
+            .position(|ix| *ix == self.selected_row)
+            .unwrap_or(0) as isize;
+        let next = (position + delta).clamp(0, selectable.len() as isize - 1) as usize;
+        self.selected_row = selectable[next];
+        self.remember_selection(&rows);
+        self.list_scroll_handle.scroll_to_item(self.selected_row);
+    }
+
+    /// Only the connection prompt this draw shows holds the keys while it
+    /// asks (`RemoteConnectionPrompt::holds_the_keys`): the selected host's,
+    /// or the one of the server being added. Another host's that still asks
+    /// holds none until it shows again, as when you select its host again.
+    fn mark_shown_prompt(&self, cx: &mut Context<Self>) {
+        let shown = match &self.mode {
+            Mode::Default => self.selected_server_key().and_then(|key| {
+                match &self.browsers.get(&key)?.status {
+                    ConnectionStatus::Connecting { prompt, .. } => Some(prompt.clone()),
+                    _ => None,
+                }
+            }),
+            Mode::CreateRemoteServer(state) => state.ssh_prompt.clone(),
+            #[cfg(target_os = "windows")]
+            Mode::AddWslDistro(state) => state.connection_prompt.clone(),
+            _ => None,
+        };
+        let mut prompts: Vec<Entity<RemoteConnectionPrompt>> = self
+            .browsers
+            .values()
+            .filter_map(|browser| match &browser.status {
+                ConnectionStatus::Connecting { prompt, .. } => Some(prompt.clone()),
+                _ => None,
+            })
+            .collect();
+        prompts.extend(shown.clone());
+        for prompt in prompts {
+            let shows = shown.as_ref() == Some(&prompt);
+            let workspace = self.workspace.clone();
+            prompt.update(cx, |prompt, _| {
+                if shows {
+                    prompt.show_on(workspace)
+                } else {
+                    prompt.hide()
+                }
+            });
+        }
+    }
+
+    fn select_server(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.state.servers.len() {
+            return;
+        }
+        self.selected_server = ix;
+        self.drop_new_folder(window, cx);
+        self.selected_row = 0;
+        self.selected_paths = None;
+        self.refresh_open_projects(window, cx);
+        // Wait until the selection rests on a server, so arrowing through the
+        // list does not open a connection to each one.
+        self.auto_connect_task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if this.selected_server == ix {
+                    this.maybe_auto_connect(window, cx);
+                }
+            })
+            .ok();
+        });
+        self.ensure_listing(cx);
+        self.ensure_row_selection(cx);
+        cx.notify();
+    }
+
+    /// Starts on the server of the current window's project when there is one.
+    fn select_initial_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .remote_connection_options(cx)
+        });
+        let ix = current
+            .map(|options| server_key_for_options(&options))
+            .and_then(|key| {
+                self.state
+                    .servers
+                    .iter()
+                    .position(|server| server_key(server) == key)
+            })
+            .unwrap_or(0);
+        self.select_server(ix, window, cx);
+    }
+
+    /// Servers that connected without a prompt before are listed again on
+    /// their own; the others wait for the Connect button.
+    fn maybe_auto_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Default) {
+            return;
+        }
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if ssh_options(&entry).is_none() {
+            return;
+        }
+        let key = server_key(&entry);
+        let Some(cache) = self.cache.server(&key) else {
+            return;
+        };
+        if cache.needs_prompt {
+            return;
+        }
+        let browser = self
+            .browsers
+            .entry(key)
+            .or_insert_with(ServerBrowser::new);
+        if browser.auto_connect_tried
+            || !matches!(browser.status, ConnectionStatus::NotConnected)
+        {
+            return;
+        }
+        browser.auto_connect_tried = true;
+        self.connect_selected(window, cx);
+    }
+
+    fn connect_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let Some(options) = ssh_options(&entry) else {
+            return;
+        };
+        // A host that only comes from ~/.ssh/config gets its settings entry
+        // first, so its projects and root have somewhere to be saved.
+        if let RemoteEntry::SshConfig { host } = &entry {
+            let host = host.clone();
+            self.create_host_from_ssh_config(&host, cx);
+            self.refresh_servers(cx);
+        }
+        let key = server_key(&entry);
+        let prompt = cx.new(|cx| {
+            RemoteConnectionPrompt::new(
+                options.connection_string(),
+                options.nickname.clone(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        // The dialog shows it on its project, where it holds the keys while
+        // the host asks (see `RemoteConnectionPrompt::holds_the_keys`).
+        prompt.update(cx, |prompt, _| prompt.show_on(self.workspace.clone()));
+        let connecting = connect(
+            ConnectionIdentifier::setup(),
+            RemoteConnectionOptions::Ssh(options),
+            prompt.clone(),
+            window,
+            cx,
+        );
+        let task = cx.spawn_in(window, {
+            let key = key.clone();
+            let prompt = prompt.clone();
+            async move |this, cx| {
+                let result = connecting.await;
+                this.update_in(cx, |this, window, cx| {
+                    this.cache.server_mut(&key).needs_prompt = prompt.read(cx).prompted();
+                    this.cache.save().log_err();
+                    let Some(browser) = this.browsers.get_mut(&key) else {
+                        return;
+                    };
+                    match result {
+                        Ok(Some(client)) => {
+                            let Some(app_state) = this
+                                .workspace
+                                .read_with(cx, |workspace, _| workspace.app_state().clone())
+                                .log_err()
+                            else {
+                                return;
+                            };
+                            let project = Project::remote(
+                                client.clone(),
+                                app_state.client.clone(),
+                                app_state.node_runtime.clone(),
+                                app_state.user_store.clone(),
+                                app_state.languages.clone(),
+                                app_state.fs.clone(),
+                                true,
+                                cx,
+                            );
+                            browser.status = ConnectionStatus::Connected { client, project };
+                            this.resolve_home_and_list(&key, cx);
+                        }
+                        Ok(None) => browser.status = ConnectionStatus::NotConnected,
+                        Err(error) => browser.status = ConnectionStatus::Failed(format!("{error:#}")),
+                    }
+                    if matches!(this.mode, Mode::Default) {
+                        this.focus_handle(cx).focus(window, cx);
+                    }
+                    this.ensure_row_selection(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        let browser = self
+            .browsers
+            .entry(key)
+            .or_insert_with(ServerBrowser::new);
+        browser.status = ConnectionStatus::Connecting {
+            prompt,
+            _task: task,
+        };
+        browser.listing_error = None;
+        self.ensure_row_selection(cx);
+        cx.notify();
+    }
+
+    fn resolve_home_and_list(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(project) = self
+            .browsers
+            .get(key)
+            .and_then(|browser| browser.project().cloned())
+        else {
+            return;
+        };
+        let key = key.to_string();
+        cx.spawn(async move |this, cx| {
+            let home = project
+                .read_with(cx, |project, cx| project.resolve_abs_path("~", cx))
+                .await
+                .and_then(|path| path.into_abs_path());
+            this.update(cx, |this, cx| {
+                if let Some(home) = home {
+                    this.cache.server_mut(&key).home = Some(browser::normalize_path(&home));
+                }
+                if this.selected_server_key().as_deref() == Some(key.as_str())
+                    && let Some(dir) = this.shown_dir(cx)
+                {
+                    this.list_dir(&key, dir, cx);
+                }
+                cx.notify();
+            })
+            .ok()
+        })
+        .detach();
+    }
+
+    /// Lists the shown directory when it has no cached listing yet. A listing
+    /// still running for a folder the user has left is replaced.
+    fn ensure_listing(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_server_key() else {
+            return;
+        };
+        let Some(dir) = self.shown_dir(cx) else {
+            return;
+        };
+        let cached = self
+            .cache
+            .server(&key)
+            .is_some_and(|cache| cache.dirs.contains_key(&dir));
+        let connected = self
+            .browsers
+            .get(&key)
+            .is_some_and(|browser| browser.project().is_some());
+        if connected && !cached {
+            self.list_dir(&key, dir, cx);
+        }
+    }
+
+    fn list_dir(&mut self, key: &str, dir: String, cx: &mut Context<Self>) {
+        let Some(browser) = self.browsers.get_mut(key) else {
+            return;
+        };
+        let Some(project) = browser.project().cloned() else {
+            return;
+        };
+        let listing = DirectoryLister::Project(project).list_directory(dir.clone(), cx);
+        let key = key.to_string();
+        browser.listing_task = Some(cx.spawn(async move |this, cx| {
+            let result = listing.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(items) => {
+                        let mut folders: Vec<String> = items
+                            .into_iter()
+                            .filter(|item| item.is_dir)
+                            .filter_map(|item| {
+                                item.path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                            })
+                            .filter(|name| !name.starts_with('.'))
+                            .collect();
+                        folders.sort_by_key(|name| name.to_lowercase());
+                        this.cache.server_mut(&key).dirs.insert(
+                            dir,
+                            CachedDir {
+                                folders,
+                                listed_at: browser::now_unix(),
+                            },
+                        );
+                        this.cache.save().log_err();
+                        if let Some(browser) = this.browsers.get_mut(&key) {
+                            browser.listing_error = None;
+                        }
+                    }
+                    Err(error) => {
+                        // A typed path with a typo is the usual cause, and the
+                        // server's message names its request.
+                        let error = format!("{error:#}");
+                        let missing =
+                            error.contains("(os error 2)") || error.contains("(os error 3)");
+                        let error = if missing {
+                            format!("{dir} doesn't exist")
+                        } else {
+                            error
+                        };
+                        if let Some(browser) = this.browsers.get_mut(&key) {
+                            browser.listing_error = Some(error);
+                        }
+                    }
+                }
+                if let Some(browser) = this.browsers.get_mut(&key) {
+                    browser.listing_task = None;
+                }
+                this.ensure_row_selection(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn list_shown_dir(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_server_key() else {
+            return;
+        };
+        if let Some(dir) = self.shown_dir(cx) {
+            self.list_dir(&key, dir, cx);
+        }
+    }
+
+    /// Shows `dir` in the right pane; the root shows the start view. The
+    /// selection lands on the folder we came from when going up, otherwise
+    /// on the folder itself.
+    fn show_dir(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let key = server_key(&entry);
+        let root = self.resolved_root(&entry);
+        let previous = self.shown_dir(cx);
+        let browser = self
+            .browsers
+            .entry(key)
+            .or_insert_with(ServerBrowser::new);
+        browser.current_dir = if root.as_deref() == Some(dir.as_str()) {
+            None
+        } else {
+            Some(dir.clone())
+        };
+        browser.listing_error = None;
+        let came_from = previous.as_deref().and_then(|previous| {
+            let first = browser::relative_to(&dir, previous)?
+                .split(['/', '\\'])
+                .next()?;
+            Some(browser::join(&dir, first))
+        });
+        self.drop_new_folder(window, cx);
+        if !self.query(cx).is_empty() {
+            self.query_editor
+                .update(cx, |editor, cx| editor.clear(window, cx));
+            self.state.filtered_servers = None;
+        }
+        self.pane_focus = PaneFocus::Projects;
+        self.selected_row = 0;
+        self.selected_paths = Some(vec![came_from.unwrap_or(dir)]);
+        self.ensure_listing(cx);
+        self.ensure_row_selection(cx);
+        cx.notify();
+    }
+
+    fn enter_selected_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.rows(cx);
+        let Some(Row::Entry(entry)) = rows.get(self.selected_row) else {
+            return;
+        };
+        if !entry.can_enter || entry.server != self.selected_server {
+            return;
+        }
+        let Some(path) = entry.paths.first().cloned() else {
+            return;
+        };
+        self.show_dir(path.clone(), window, cx);
+        // Entering lists the folder again, so the pane shows what is there now.
+        if let Some(key) = self.selected_server_key() {
+            self.list_dir(&key, path, cx);
+        }
+    }
+
+    /// Goes up one folder, past the root too. Returns false at the top. A
+    /// typed path shows its own folder, and goes up from there.
+    fn leave_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(dir) = self.shown_dir(cx) else {
+            return false;
+        };
+        let Some(parent) = browser::parent(&dir) else {
+            return false;
+        };
+        self.show_dir(parent, window, cx);
+        true
+    }
+
+    /// Replaces the typed path with the selected folder, so the next
+    /// keystrokes filter inside it.
+    fn complete_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let rows = self.rows(cx);
+        let Some(Row::Entry(entry)) = rows.get(self.selected_row) else {
+            return false;
+        };
+        if entry.this_folder {
+            return false;
+        }
+        let Some(path) = entry.paths.first() else {
+            return false;
+        };
+        let home = self
+            .selected_server_key()
+            .and_then(|key| self.home_dir(&key));
+        let shown = if self.query(cx).starts_with('~') {
+            browser::display_with_home(path, home.as_deref())
+        } else {
+            path.clone()
+        };
+        let text = format!("{shown}{}", browser::separator(path));
+        self.query_editor.update(cx, |editor, cx| {
+            editor.set_text(text, window, cx);
+            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+        });
+        true
+    }
+
+    fn active_prompt(&self, cx: &App) -> Option<Entity<RemoteConnectionPrompt>> {
+        let key = self.selected_server_key()?;
+        match &self.browsers.get(&key)?.status {
+            ConnectionStatus::Connecting { prompt, .. } if prompt.read(cx).is_prompting() => {
+                Some(prompt.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Drops a connection attempt that is waiting for the user's answer.
+    /// Dropping the task cancels it; the host is remembered as one that asks.
+    fn cancel_prompted_connection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.selected_server_key() else {
+            return false;
+        };
+        if self.active_prompt(cx).is_none() {
+            return false;
+        }
+        if let Some(browser) = self.browsers.get_mut(&key) {
+            browser.status = ConnectionStatus::NotConnected;
+        }
+        self.cache.server_mut(&key).needs_prompt = true;
+        self.cache.save().log_err();
+        self.ensure_row_selection(cx);
+        true
+    }
+
+    fn confirm_default(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.active_prompt(cx)
+            && prompt.read(cx).is_focused(window, cx)
+        {
+            prompt.update(cx, |prompt, cx| prompt.confirm(window, cx));
+            return;
+        }
+        if let Some(editor) = self.new_folder.clone()
+            && editor.focus_handle(cx).is_focused(window)
+        {
+            self.create_folder(editor, window, cx);
+            return;
+        }
+        if self.pane_focus == PaneFocus::Servers {
+            self.pane_focus = PaneFocus::Projects;
+            self.ensure_row_selection(cx);
+            cx.notify();
+            return;
+        }
+        let rows = self.rows(cx);
+        match rows.get(self.selected_row) {
+            Some(Row::Entry(entry)) => self.open_entry(entry.clone(), secondary, window, cx),
+            Some(Row::Connect) => self.connect_selected(window, cx),
+            Some(Row::ServerHit { server, .. }) => {
+                let server = *server;
+                self.selected_paths = None;
+                self.query_editor
+                    .update(cx, |editor, cx| editor.clear(window, cx));
+                self.state.filtered_servers = None;
+                self.select_server(server, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_entry(
+        &mut self,
+        entry: EntryRow,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.state.servers.get(entry.server).cloned() else {
+            return;
+        };
+        let RemoteEntry::Project {
+            connection, index, ..
+        } = &server
+        else {
+            return;
+        };
+        let paths = entry.paths.clone();
+        if entry.saved.is_none() {
+            self.save_project(*index, paths.clone(), cx);
+        }
+        let key = server_key(&server);
+        let connected_project = self
+            .browsers
+            .get(&key)
+            .and_then(|browser| browser.project().cloned());
+        let wants_new_window = self.create_new_window != secondary;
+        match connected_project {
+            Some(project) if entry.open_in == OpenMarker::Closed && !wants_new_window => {
+                let options: RemoteConnectionOptions = connection.clone().into();
+                self.open_with_connection(options, project, paths, window, cx);
+            }
+            _ => self.open_remote_project_entry(
+                *index,
+                RemoteProject { paths },
+                connection.clone(),
+                secondary,
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Opens `paths` in this window through the connection the pane already
+    /// holds, so the project appears without a second SSH handshake.
+    fn open_with_connection(
+        &mut self,
+        connection_options: RemoteConnectionOptions,
+        project: Entity<Project>,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app_state) = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.app_state().clone())
+            .log_err()
+        else {
+            return;
+        };
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        cx.emit(DismissEvent);
+        cx.spawn_in(window, async move |_, cx| {
+            let window = cx
+                .window_handle()
+                .downcast::<MultiWorkspace>()
+                .context("the current window has no workspace")?;
+            open_remote_project_with_existing_connection(
+                connection_options,
+                project,
+                paths,
+                app_state,
+                window,
+                None,
+                None,
+                cx,
+            )
+            .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err("Failed to open project", window, cx, |_, _, _| None);
+    }
+
+    fn save_project(&mut self, index: ServerIndex, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.update_settings_file(cx, move |remote, _| {
+            let project = RemoteProject { paths };
+            match index {
+                ServerIndex::Ssh(index) => {
+                    if let Some(server) = remote
+                        .ssh_connections
+                        .as_mut()
+                        .and_then(|connections| connections.get_mut(index.0))
+                    {
+                        server.projects.insert(project);
+                    }
+                }
+                ServerIndex::Wsl(index) => {
+                    if let Some(server) = remote
+                        .wsl_connections
+                        .as_mut()
+                        .and_then(|connections| connections.get_mut(index.0))
+                    {
+                        server.projects.insert(project);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Saved project paths used to end in `/./` and some folders were saved
+    /// twice; rewrite them once so the list and the settings file agree.
+    fn normalize_saved_projects(&mut self, cx: &mut Context<Self>) {
+        let needs_cleanup = RemoteSettings::get_global(cx).ssh_connections().any(|connection| {
+            connection.projects.iter().any(|project| {
+                project
+                    .paths
+                    .iter()
+                    .any(|path| browser::normalize_path(path) != *path)
+            })
+        });
+        if !needs_cleanup {
+            return;
+        }
+        self.update_settings_file(cx, |remote, _| {
+            let Some(connections) = remote.ssh_connections.as_mut() else {
+                return;
+            };
+            for connection in connections {
+                connection.projects = connection
+                    .projects
+                    .iter()
+                    .map(|project| RemoteProject {
+                        paths: project
+                            .paths
+                            .iter()
+                            .map(|path| browser::normalize_path(path))
+                            .collect(),
+                    })
+                    .collect();
+            }
+        });
+    }
+
+    fn set_root(&mut self, root: Option<String>, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let RemoteEntry::Project {
+            index: ServerIndex::Ssh(index),
+            ..
+        } = entry
+        else {
+            return;
+        };
+        let key = server_key(&entry);
+        let home = self.home_dir(&key);
+        let value = root
+            .as_deref()
+            .map(|root| browser::display_with_home(root, home.as_deref()));
+        if let Some(browser) = self.browsers.get_mut(&key) {
+            browser.current_dir = None;
+        }
+        self.selected_row = 0;
+        self.selected_paths = None;
+        // A fresh listing of the new root, since the settings update that
+        // moves the pane there arrives a moment later.
+        if let Some(new_root) = root.or(home) {
+            self.list_dir(&key, new_root, cx);
+        }
+        self.update_settings_file(cx, move |remote, _| {
+            if let Some(connection) = remote
+                .ssh_connections
+                .as_mut()
+                .and_then(|connections| connections.get_mut(index.0))
+            {
+                connection.projects_root = value;
+            }
+        });
+    }
+
+    fn view_selected_server_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(RemoteEntry::Project {
+            connection, index, ..
+        }) = self.selected_entry().cloned()
+        else {
+            return;
+        };
+        self.view_server_options((index, connection.into()), window, cx);
+    }
+
+    /// The old path prompt, for folders outside the listed tree. It reuses the
+    /// pane's connection when there is one.
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if let RemoteEntry::SshConfig { host } = &entry {
+            let options: RemoteConnectionOptions = entry.connection().into_owned().into();
+            let index = self.create_host_from_ssh_config(host, cx);
+            self.create_remote_project(index.into(), options, window, cx);
+            return;
+        }
+        let RemoteEntry::Project {
+            connection, index, ..
+        } = &entry
+        else {
+            return;
+        };
+        let options: RemoteConnectionOptions = connection.clone().into();
+        let key = server_key(&entry);
+        let project = self
+            .browsers
+            .get(&key)
+            .and_then(|browser| browser.project().cloned());
+        match project {
+            Some(project) => {
+                let path_style = project.read(cx).path_style(cx);
+                let mut start = self
+                    .shown_dir(cx)
+                    .or_else(|| self.home_dir(&key))
+                    .unwrap_or_else(|| match path_style {
+                        PathStyle::Unix => "/".to_string(),
+                        PathStyle::Windows => "C:\\".to_string(),
+                    });
+                let separator = path_style.primary_separator();
+                if !start.ends_with(separator) {
+                    start.push_str(separator);
+                }
+                let picker = ProjectPicker::new(
+                    self.create_new_window,
+                    *index,
+                    options,
+                    project,
+                    RemotePathBuf::new(start, path_style),
+                    self.workspace.clone(),
+                    window,
+                    cx,
+                );
+                self.mode = Mode::ProjectPicker(picker);
+                self.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+            None => self.create_remote_project(*index, options, window, cx),
+        }
+    }
+
+    fn create_folder(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = editor
+            .read(cx)
+            .text(cx)
+            .trim()
+            .trim_matches(['/', '\\'])
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let key = server_key(&entry);
+        let Some(dir) = self.listing_dir(&entry) else {
+            return;
+        };
+        let Some(client) = self
+            .browsers
+            .get(&key)
+            .and_then(|browser| browser.client().cloned())
+        else {
+            return;
+        };
+        let path = browser::join(&dir, &name);
+        let command = {
+            let client = client.read(cx);
+            if client.remote_platform().os.is_windows() {
+                let script = format!(
+                    "New-Item -ItemType Directory -Force -LiteralPath '{}' | Out-Null",
+                    path.replace('\'', "''")
+                );
+                client.build_command(
+                    Some("powershell".into()),
+                    &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script],
+                    &HashMap::default(),
+                    None,
+                    None,
+                    Interactive::No,
+                )
+            } else {
+                client.build_command(
+                    Some("mkdir".into()),
+                    &["-p".into(), "--".into(), path.clone()],
+                    &HashMap::default(),
+                    None,
+                    None,
+                    Interactive::No,
+                )
+            }
+        };
+        let Some(command) = command.log_err() else {
+            return;
+        };
+        self.new_folder = None;
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        let server = self.selected_server;
+        cx.spawn_in(window, async move |this, cx| {
+            let output = cx
+                .background_spawn(async move {
+                    util::command::new_command(&command.program)
+                        .args(&command.args)
+                        .envs(&command.env)
+                        .output()
+                        .await
+                })
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            this.update_in(cx, |this, window, cx| {
+                this.list_shown_dir(cx);
+                let entry = EntryRow {
+                    server,
+                    saved: None,
+                    name: name.into(),
+                    detail: SharedString::default(),
+                    paths: vec![path],
+                    last_opened: None,
+                    open_in: OpenMarker::Closed,
+                    can_enter: true,
+                    this_folder: false,
+                    highlights: Vec::new(),
+                    server_label: None,
+                };
+                this.open_entry(entry, false, window, cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err("Could not create the folder", window, cx, |_, _, _| None);
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        self.pane_focus = PaneFocus::Projects;
+        if query.is_empty() || self.path_query(cx).is_some() {
+            self.filter_task = Task::ready(());
+            self.state.filtered_servers = None;
+            if !query.is_empty() {
+                if let Some(browser) = self
+                    .selected_server_key()
+                    .and_then(|key| self.browsers.get_mut(&key))
+                {
+                    browser.listing_error = None;
+                }
+                self.selected_row = 0;
+                self.selected_paths = None;
+                self.ensure_listing(cx);
+            } else {
+                // Clearing the box keeps the selection a folder change just
+                // made, which may still be listing; a search result goes.
+                let shown_dir = self.shown_dir(cx);
+                let keep = self
+                    .selected_paths
+                    .as_ref()
+                    .and_then(|paths| paths.first())
+                    .zip(shown_dir)
+                    .is_some_and(|(path, dir)| {
+                        *path == dir || browser::parent(path).as_deref() == Some(dir.as_str())
+                    });
+                if !keep {
+                    self.selected_row = 0;
+                    self.selected_paths = None;
+                }
+            }
+            self.ensure_row_selection(cx);
+            cx.notify();
+            return;
+        }
+        self.selected_row = 0;
+        self.selected_paths = None;
+        self.ensure_row_selection(cx);
+        cx.notify();
+        let filter_data = self.state.filter_data.clone();
+        let executor = cx.background_executor().clone();
+        // Replacing the task drops any run for an older query, so results
+        // never arrive out of order.
+        self.filter_task = cx.spawn(async move |this, cx| {
+            let cancel = AtomicBool::new(false);
+            let Some(results) = filter::run_async(&filter_data, &query, &cancel, executor).await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.state.filtered_servers = Some(results);
+                this.ensure_row_selection(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// Lets go of the new-folder editor and returns focus to the search box
+    /// when the editor had it.
+    fn drop_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.new_folder.take()
+            && editor.focus_handle(cx).is_focused(window)
+        {
+            self.query_editor.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        match self.pane_focus {
+            PaneFocus::Servers => self.select_server(self.selected_server + 1, window, cx),
+            PaneFocus::Projects => self.move_row(1, cx),
+        }
+        cx.notify();
+    }
+
+    fn select_previous(
+        &mut self,
+        _: &menu::SelectPrevious,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        match self.pane_focus {
+            PaneFocus::Servers => {
+                self.select_server(self.selected_server.saturating_sub(1), window, cx)
+            }
+            PaneFocus::Projects => self.move_row(-1, cx),
+        }
+        cx.notify();
+    }
+
+    fn select_child(&mut self, _: &menu::SelectChild, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        if self.pane_focus == PaneFocus::Servers {
+            self.pane_focus = PaneFocus::Projects;
+            self.ensure_row_selection(cx);
+            cx.notify();
+            return;
+        }
+        if !self.query(cx).is_empty() && !self.caret_at_end_of_query(cx) {
+            self.query_editor.update(cx, |editor, cx| {
+                editor.move_right(&editor::actions::MoveRight, window, cx)
+            });
+            return;
+        }
+        if self.path_query(cx).is_some() {
+            self.complete_path(window, cx);
+        } else {
+            self.enter_selected_folder(window, cx);
+        }
+    }
+
+    fn select_parent(
+        &mut self,
+        _: &menu::SelectParent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        if !self.query(cx).is_empty() {
+            self.query_editor.update(cx, |editor, cx| {
+                editor.move_left(&editor::actions::MoveLeft, window, cx)
+            });
+            return;
+        }
+        if self.pane_focus == PaneFocus::Projects {
+            self.leave_folder(window, cx);
+        }
+    }
+
+    fn delete_or_go_up(&mut self, _: &DeleteOrGoUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        if self.query_editor.read(cx).text(cx).is_empty() {
+            self.leave_folder(window, cx);
+        } else {
+            self.query_editor.update(cx, |editor, cx| {
+                editor.backspace(&editor::actions::Backspace, window, cx)
+            });
+        }
+    }
+
+    fn make_default_folder(
+        &mut self,
+        _: &MakeDefaultFolder,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        let Some(key) = self.selected_server_key() else {
+            return;
+        };
+        // While a path is typed the pane shows that folder, which the path
+        // bar offers no button for, rather than the one entered before.
+        if self.path_query(cx).is_some() {
+            return;
+        }
+        let Some(dir) = self
+            .browsers
+            .get(&key)
+            .and_then(|browser| browser.current_dir.clone())
+        else {
+            return;
+        };
+        let is_home = self.home_dir(&key).as_deref() == Some(dir.as_str());
+        self.set_root(if is_home { None } else { Some(dir) }, cx);
+    }
+
+    fn secondary_confirm(
+        &mut self,
+        _: &menu::SecondaryConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        self.confirm_default(true, window, cx);
+    }
+
+    fn toggle_pane(&mut self, _: &TogglePane, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        // While a path is typed, Tab only completes it: in the servers pane
+        // the arrows would pick another server for the same path.
+        if self.pane_focus == PaneFocus::Projects && self.path_query(cx).is_some() {
+            self.complete_path(window, cx);
+            return;
+        }
+        self.pane_focus = match self.pane_focus {
+            PaneFocus::Servers => PaneFocus::Projects,
+            PaneFocus::Projects => PaneFocus::Servers,
+        };
+        self.ensure_row_selection(cx);
+        cx.notify();
+    }
+
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        let Some(key) = self.selected_server_key() else {
+            return;
+        };
+        if self
+            .browsers
+            .get(&key)
+            .and_then(|browser| browser.project())
+            .is_none()
+        {
+            return;
+        }
+        if let Some(path_query) = self.path_query(cx) {
+            self.show_dir(path_query.dir, window, cx);
+        } else if !self.query(cx).is_empty() {
+            self.query_editor
+                .update(cx, |editor, cx| editor.clear(window, cx));
+            self.state.filtered_servers = None;
+        }
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("New folder name", window, cx);
+            editor
+        });
+        editor.focus_handle(cx).focus(window, cx);
+        self.new_folder = Some(editor);
+        self.pane_focus = PaneFocus::Projects;
+        cx.notify();
+    }
+
+    fn refresh_listing(
+        &mut self,
+        _: &RefreshListing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.mode, Mode::Default) {
+            cx.propagate();
+            return;
+        }
+        // A server that asks for a password isn't connected on its own, and
+        // the folders shown come from the cache until it is.
+        let status = self
+            .selected_server_key()
+            .and_then(|key| self.browsers.get(&key))
+            .map(|browser| &browser.status);
+        match status {
+            None | Some(ConnectionStatus::NotConnected | ConnectionStatus::Failed(_)) => {
+                self.connect_selected(window, cx)
+            }
+            // A connection that is asking for a password keeps going.
+            Some(ConnectionStatus::Connecting { .. }) => {}
+            Some(_) => self.list_shown_dir(cx),
+        }
+    }
+
+    fn render_default(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.rows(cx);
+        v_flex()
+            .size_full()
+            .child(self.render_search_field(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .h(rems(26.))
+                    .child(self.render_server_pane(window, cx))
+                    .child(self.render_project_pane(&rows, window, cx)),
+            )
+            .child(self.render_default_footer(&rows, cx))
+    }
+
+    fn render_search_field(&self, cx: &Context<Self>) -> AnyElement {
+        h_flex()
+            .h(rems(2.5))
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                Icon::new(IconName::MagnifyingGlass)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                div()
+                    .key_context("RemoteServerSearch")
+                    .flex_1()
+                    .child(self.query_editor.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_server_pane(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (has_open_project, is_local) = Self::workspace_flags(&self.workspace, cx);
+        let servers = self
+            .state
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| {
+                let key = server_key(entry);
+                let connected = self
+                    .browsers
+                    .get(&key)
+                    .is_some_and(|browser| browser.project().is_some())
+                    || self.server_has_open_project(&key);
+                let icon = match entry.connection().as_ref() {
+                    Connection::Wsl(_) => IconName::Linux,
+                    Connection::DevContainer(_) => IconName::Box,
+                    Connection::Ssh(_) => IconName::Server,
+                };
+                let status_dot = div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .flex_none()
+                    .map(|dot| {
+                        if connected {
+                            dot.bg(cx.theme().status().success)
+                        } else {
+                            dot.border_1().border_color(cx.theme().colors().icon_muted)
+                        }
+                    });
+                div()
+                    .child(
+                        ListItem::new(("server", ix))
+                            .inset(true)
+                            .spacing(ui::ListItemSpacing::Sparse)
+                            .toggle_state(ix == self.selected_server)
+                            .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(Label::new(entry.display_host().to_string()).truncate())
+                                    .child(div().flex_1())
+                                    .child(status_dot),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pane_focus = PaneFocus::Projects;
+                                this.select_server(ix, window, cx);
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        let pane = v_flex()
+            .w(rems(11.5))
+            .flex_none()
+            .h_full()
+            .py_1()
+            .border_r_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                div()
+                    .id("remote-servers")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(servers),
+            )
+            .child(ListSeparator)
+            .child(
+                ListItem::new("add-server")
+                    .inset(true)
+                    .spacing(ui::ListItemSpacing::Sparse)
+                    .start_slot(Icon::new(IconName::Plus).size(IconSize::Small).color(Color::Muted))
+                    .child(Label::new("Add Server"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.mode = Mode::CreateRemoteServer(CreateRemoteServer::new(window, cx));
+                        cx.notify();
+                    })),
+            )
+            .when(has_open_project && is_local, |this| {
+                this.child(
+                    ListItem::new("add-dev-container")
+                        .inset(true)
+                        .spacing(ui::ListItemSpacing::Sparse)
+                        .start_slot(Icon::new(IconName::Box).size(IconSize::Small).color(Color::Muted))
+                        .child(Label::new("Dev Container"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.init_dev_container_mode(window, cx);
+                        })),
+                )
+            });
+        #[cfg(target_os = "windows")]
+        let pane = pane.child(
+            ListItem::new("add-wsl")
+                .inset(true)
+                .spacing(ui::ListItemSpacing::Sparse)
+                .start_slot(Icon::new(IconName::Linux).size(IconSize::Small).color(Color::Muted))
+                .child(Label::new("Add WSL Distro"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.mode = Mode::AddWslDistro(AddWslDistro::new(window, cx));
+                    cx.notify();
+                })),
+        );
+        pane.into_any_element()
+    }
+
+    fn render_project_pane(
+        &self,
+        rows: &[Row],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = if self.state.servers.is_empty() {
+            vec![
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(Label::new("No servers yet"))
+                    .child(
+                        Label::new("Add a server on the left to list its folders here.")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            ]
+        } else {
+            rows.iter()
+                .enumerate()
+                .map(|(ix, row)| self.render_row(ix, row, window, cx))
+                .collect::<Vec<_>>()
+        };
+        let header = self
+            .selected_entry()
+            .map(|entry| self.render_pane_header(entry, cx));
+        let path_bar = self.render_path_bar(cx);
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(header)
+            .children(path_bar)
+            .child(
+                div()
+                    .id("remote-browser-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll_handle)
+                    .py_1()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_pane_header(&self, entry: &RemoteEntry, cx: &mut Context<Self>) -> AnyElement {
+        let is_ssh = ssh_options(entry).is_some();
+        let is_saved_server = matches!(entry, RemoteEntry::Project { .. });
+        let this = cx.weak_entity();
+        let focus_handle = self.focus_handle(cx);
+        let dir_name = self
+            .shown_dir(cx)
+            .map(|dir| browser::file_name(&dir).to_string())
+            .unwrap_or_else(|| "~".to_string());
+        let new_menu = PopoverMenu::new("project-new-menu")
+            .trigger(
+                IconButton::new("project-new", IconName::Plus)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("New…")),
+            )
+            .menu(move |window, cx| {
+                {
+                    let this = this.clone();
+                    let focus_handle = focus_handle.clone();
+                    let dir_name = dir_name.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        menu.context(focus_handle)
+                            .action(
+                                format!("New Folder in {dir_name}…"),
+                                NewFolder.boxed_clone(),
+                            )
+                            .entry("Open Another Folder…", None, move |window, cx| {
+                                this.update(cx, |this, cx| this.open_folder_dialog(window, cx))
+                                    .ok();
+                            })
+                            .separator()
+                            .action("Refresh Listing", RefreshListing.boxed_clone())
+                    }))
+                }
+            });
+
+        h_flex()
+            .h(rems(2.5))
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                Icon::new(IconName::Server)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(entry.display_host().to_string())
+                    .weight(gpui::FontWeight::SEMIBOLD)
+                    .truncate(),
+            )
+            .child(div().flex_1())
+            .when(is_ssh, |this| this.child(new_menu))
+            .when(is_saved_server, |this| {
+                this.child(
+                    IconButton::new("server-options", IconName::Ellipsis)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Server Options"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.view_selected_server_options(window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The folder shown on the right as clickable parts, with a button that
+    /// goes up and one that makes the folder the default.
+    fn render_path_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let entry = self.selected_entry()?;
+        ssh_options(entry)?;
+        let key = server_key(entry);
+        let dir = self.shown_dir(cx)?;
+        let home = self.home_dir(&key);
+        let root = self.resolved_root(entry);
+        let typing_path = self.path_query(cx).is_some();
+        let browsing_elsewhere = !typing_path
+            && self
+                .browsers
+                .get(&key)
+                .is_some_and(|browser| browser.current_dir.is_some());
+        let can_make_default = browsing_elsewhere && matches!(entry, RemoteEntry::Project { .. });
+        let count = self
+            .cache
+            .server(&key)
+            .and_then(|cache| cache.dirs.get(&dir))
+            .map(|cached| cached.folders.len());
+
+        let segments = browser::segments(&dir, home.as_deref());
+        let last = segments.len().saturating_sub(1);
+        let mut bar = h_flex()
+            .h(rems(2.))
+            .flex_none()
+            .pl_1()
+            .pr_2()
+            .gap_0p5()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                IconButton::new("folder-up", IconName::ChevronLeft)
+                    .icon_size(IconSize::Small)
+                    .disabled(browser::parent(&dir).is_none())
+                    .tooltip(Tooltip::text("Go Up"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.leave_folder(window, cx);
+                    })),
+            );
+        for (ix, (label, path)) in segments.into_iter().enumerate() {
+            if ix > 0 {
+                bar = bar.child(Label::new("/").size(LabelSize::Small).color(Color::Disabled));
+            }
+            let is_default = root.as_deref() == Some(path.as_str());
+            let content = h_flex()
+                .gap_0p5()
+                .when(is_default, |this| {
+                    this.child(
+                        Icon::new(IconName::Pin)
+                            .size(IconSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                })
+                .child(if ix == last {
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .weight(gpui::FontWeight::SEMIBOLD)
+                } else {
+                    Label::new(label).size(LabelSize::Small).color(Color::Muted)
+                });
+            bar = bar.child(if ix == last {
+                div().px_1().child(content).into_any_element()
+            } else {
+                ButtonLike::new(("path-segment", ix))
+                    .child(content)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_dir(path.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            });
+        }
+        bar = bar.child(div().flex_1()).children(count.map(|count| {
+            Label::new(format!("{count} folder{}", if count == 1 { "" } else { "s" }))
+                .size(LabelSize::XSmall)
+                .color(Color::Disabled)
+        }));
+        if can_make_default {
+            bar = bar.child(
+                Button::new("make-default", "Make Default")
+                    .style(ButtonStyle::Outlined)
+                    .size(ButtonSize::Compact)
+                    .label_size(LabelSize::Small)
+                    .start_icon(
+                        Icon::new(IconName::Pin)
+                            .size(IconSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                    .key_binding(KeyBinding::for_action_in(
+                        &MakeDefaultFolder,
+                        &self.query_editor.focus_handle(cx),
+                        cx,
+                    ))
+                    .tooltip(Tooltip::text("Open the remote projects window in this folder"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.make_default_folder(&MakeDefaultFolder, window, cx);
+                    })),
+            );
+        }
+        Some(bar.into_any_element())
+    }
+
+    fn render_row(
+        &self,
+        ix: usize,
+        row: &Row,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = ix == self.selected_row && self.pane_focus == PaneFocus::Projects;
+        match row {
+            Row::Section { title, meta } => h_flex()
+                .h(rems(1.75))
+                .px_3()
+                .mt_1()
+                .gap_2()
+                .child(
+                    Label::new(title.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(div().flex_1())
+                .children(meta.clone().map(|meta| {
+                    Label::new(meta)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Disabled)
+                }))
+                .into_any_element(),
+            Row::Entry(entry) => self.render_entry_row(ix, entry, selected, cx),
+            Row::ServerHit { server, highlights } => {
+                let name = self
+                    .state
+                    .servers
+                    .get(*server)
+                    .map(|entry| entry.display_host().to_string())
+                    .unwrap_or_default();
+                ListItem::new(("server-hit", ix))
+                    .inset(true)
+                    .spacing(ui::ListItemSpacing::Sparse)
+                    .toggle_state(selected)
+                    .start_slot(
+                        Icon::new(IconName::Server)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(HighlightedLabel::new(name, highlights.clone()))
+                    .end_slot(
+                        Label::new("show projects")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.selected_row = ix;
+                        this.confirm_default(false, window, cx);
+                    }))
+                    .into_any_element()
+            }
+            Row::Connect => ListItem::new(("connect", ix))
+                .inset(true)
+                .spacing(ui::ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(
+                    Icon::new(IconName::ArrowUpRight)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new("Connect to list folders"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.selected_row = ix;
+                    this.connect_selected(window, cx);
+                }))
+                .into_any_element(),
+            Row::Status(text) => h_flex()
+                .h(rems(1.875))
+                .px_3()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::LoadCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .with_rotate_animation(2),
+                )
+                .child(
+                    Label::new(text.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+            Row::Note(text) => h_flex()
+                .h(rems(1.875))
+                .px_3()
+                .child(
+                    Label::new(text.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+            Row::Error(text) => h_flex()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_start()
+                .child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Small)
+                        .color(Color::Error),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(text.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Error),
+                    ),
+                )
+                .into_any_element(),
+            Row::Prompt(prompt) => {
+                // The prompt view fills its container. A question takes the
+                // room its lines and input need, such as whether to trust a
+                // new host's key, and a status one line.
+                div()
+                    .px_1()
+                    .when(!prompt.read(cx).is_prompting(), |row| row.h(rems(2.25)))
+                    .child(prompt.clone())
+                    .into_any_element()
+            }
+            Row::NewFolder(editor) => h_flex()
+                .h(rems(1.875))
+                .px_3()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::Folder)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(div().flex_1().child(editor.clone()))
+                .child(
+                    Label::new("Enter creates it")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Disabled),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn render_entry_row(
+        &self,
+        ix: usize,
+        entry: &EntryRow,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let end_label = match (&entry.server_label, entry.open_in, entry.last_opened) {
+            (Some(server), _, _) => Some(
+                Label::new(server.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            ),
+            (None, OpenMarker::OpenHere, _) => Some(
+                Label::new("open here")
+                    .size(LabelSize::Small)
+                    .color(Color::Accent),
+            ),
+            (None, OpenMarker::OpenElsewhere, _) => Some(
+                Label::new("open")
+                    .size(LabelSize::Small)
+                    .color(Color::Accent),
+            ),
+            (None, OpenMarker::Closed, _) if entry.this_folder => Some(
+                Label::new("open this folder")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            ),
+            (None, OpenMarker::Closed, Some(when)) => Some(
+                Label::new(browser::relative_time(when, Utc::now()))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            ),
+            (None, OpenMarker::Closed, None) => None,
+        };
+        let is_default = entry.server_label.is_none()
+            && entry.server == self.selected_server
+            && self
+                .selected_entry()
+                .and_then(|server| self.resolved_root(server))
+                .is_some_and(|root| entry.paths == [root]);
+        let enter_button = entry.can_enter.then(|| {
+            IconButton::new(("enter", ix), IconName::ChevronRight)
+                .icon_size(IconSize::Small)
+                .shape(IconButtonShape::Square)
+                .tooltip(Tooltip::text("Show Folders Inside"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pane_focus = PaneFocus::Projects;
+                    this.selected_row = ix;
+                    let rows = this.rows(cx);
+                    this.remember_selection(&rows);
+                    this.enter_selected_folder(window, cx);
+                }))
+        });
+        let forget_button = entry.saved.filter(|_| !entry.this_folder).map(|_| {
+            let server = entry.server;
+            let paths = entry.paths.clone();
+            IconButton::new(("forget", ix), IconName::Trash)
+                .icon_size(IconSize::Small)
+                .shape(IconButtonShape::Square)
+                .tooltip(Tooltip::text("Remove from Recent"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(RemoteEntry::Project { index, .. }) =
+                        this.state.servers.get(server)
+                    {
+                        let index = *index;
+                        this.delete_remote_project(
+                            index,
+                            &RemoteProject {
+                                paths: paths.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                }))
+        });
+        let unopened_listing =
+            entry.saved.is_none() && entry.server_label.is_none() && !entry.this_folder;
+        let icon = if entry.this_folder {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        };
+        let item = ListItem::new(("entry", ix))
+            .inset(true)
+            .spacing(ui::ListItemSpacing::Sparse)
+            .toggle_state(selected)
+            .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        HighlightedLabel::new(entry.name.clone(), entry.highlights.clone())
+                            .when(unopened_listing, |label| label.color(Color::Muted))
+                            .map(|label| {
+                                if entry.server_label.is_some() {
+                                    label.truncate_start()
+                                } else {
+                                    label.truncate()
+                                }
+                            }),
+                    )
+                    .when(!entry.detail.is_empty(), |this| {
+                        this.child(
+                            Label::new(entry.detail.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(is_default, |this| {
+                        this.child(
+                            h_flex()
+                                .flex_none()
+                                .gap_0p5()
+                                .child(
+                                    Icon::new(IconName::Pin)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                                .child(
+                                    Label::new("default")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Accent),
+                                ),
+                        )
+                    })
+                    .children(end_label.map(|label| div().flex_none().child(label))),
+            )
+            // One click selects and a second opens, so browsing with the mouse
+            // never opens a folder by accident.
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.pane_focus = PaneFocus::Projects;
+                this.selected_row = ix;
+                let rows = this.rows(cx);
+                this.remember_selection(&rows);
+                if event.click_count() >= 2 {
+                    this.confirm_default(event.modifiers().secondary(), window, cx);
+                } else {
+                    cx.notify();
+                }
+            }));
+        let item = match (forget_button, enter_button) {
+            (Some(forget), enter) => {
+                let hover = h_flex().gap_0p5().child(forget).children(enter);
+                let enter_again = entry.can_enter.then(|| {
+                    Icon::new(IconName::ChevronRight)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                });
+                item.when_some(enter_again, |item, icon| {
+                    item.end_slot(div().px_1().child(icon))
+                })
+                .end_slot_on_hover(hover)
+            }
+            (None, enter) => item.when_some(enter, |item, enter| item.end_slot(enter)),
+        };
+        item.into_any_element()
+    }
+
+    fn render_default_footer(&self, rows: &[Row], cx: &mut Context<Self>) -> AnyElement {
+        let selected = rows.get(self.selected_row);
+        let confirm_button = |label: String| {
+            Button::new("select", label)
+                .key_binding(KeyBinding::for_action(&menu::Confirm, cx))
+                .on_click(|_, window, cx| window.dispatch_action(menu::Confirm.boxed_clone(), cx))
+        };
+        let shorten = |name: &str| {
+            if name.chars().count() > 28 {
+                format!("{}…", name.chars().take(27).collect::<String>())
+            } else {
+                name.to_string()
+            }
+        };
+        let mut hint = None;
+        let typing_path = self.path_query(cx).is_some();
+        let buttons: Vec<AnyElement> = match (self.pane_focus, selected) {
+            (PaneFocus::Projects, Some(Row::Entry(entry))) => {
+                hint = if typing_path {
+                    Some("Tab completes the folder name")
+                } else if entry.this_folder {
+                    Some("← goes up, double-click opens")
+                } else if entry.can_enter {
+                    Some("→ shows the folders inside, ← goes up, double-click opens")
+                } else {
+                    Some("Double-click opens")
+                };
+                // The other button opens where Enter doesn't.
+                let secondary_label = if self.create_new_window {
+                    "This Window"
+                } else {
+                    "New Window"
+                };
+                vec![
+                    Button::new("open_new_window", secondary_label)
+                        .key_binding(KeyBinding::for_action(&menu::SecondaryConfirm, cx))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
+                        })
+                        .into_any_element(),
+                    confirm_button(format!("Open {}", shorten(&entry.name))).into_any_element(),
+                ]
+            }
+            (PaneFocus::Projects, Some(Row::Connect)) => {
+                vec![confirm_button("Connect".to_string()).into_any_element()]
+            }
+            (PaneFocus::Projects, Some(Row::ServerHit { .. })) => {
+                vec![confirm_button("Show Projects".to_string()).into_any_element()]
+            }
+            (PaneFocus::Servers, _) => {
+                hint = Some("↑↓ picks a server, Tab or → shows its folders");
+                vec![confirm_button("Show Projects".to_string()).into_any_element()]
+            }
+            _ => Vec::new(),
+        };
+        // The answer goes in below the question, which has no box around it.
+        if rows
+            .iter()
+            .any(|row| matches!(row, Row::Prompt(prompt) if prompt.read(cx).is_prompting()))
+        {
+            hint = Some("Type the answer below the question, then press Enter");
+        }
+        h_flex()
+            .w_full()
+            .p_1p5()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .children(hint.map(|hint| {
+                Label::new(hint)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .ml_1()
+            }))
+            .child(div().flex_1())
+            .children(buttons)
+            .into_any_element()
+    }
+}
+
 
 fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -> Task<()> {
     enum ConfigSource {
@@ -3026,16 +5275,7 @@ fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -
                         .chain(user_hosts.iter())
                         .map(SharedString::from)
                         .collect();
-                    let ssh_config_servers = project.ssh_config_servers.clone();
-                    let (has_open_project, is_local) =
-                        RemoteServerProjects::workspace_flags(&project.workspace, cx);
-                    project.default_picker.update(cx, |picker, cx| {
-                        picker
-                            .delegate
-                            .reload(&ssh_config_servers, has_open_project, is_local, cx);
-                        cx.notify();
-                    });
-                    cx.notify();
+                    project.refresh_servers(cx);
                 })
                 .is_err()
             {
@@ -3062,7 +5302,7 @@ impl ModalView for RemoteServerProjects {
 impl Focusable for RemoteServerProjects {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.mode {
-            Mode::Default => self.default_picker.focus_handle(cx),
+            Mode::Default => self.query_editor.focus_handle(cx),
             Mode::ProjectPicker(picker) => picker.focus_handle(cx),
             _ => self.focus_handle.clone(),
         }
@@ -3073,12 +5313,27 @@ impl EventEmitter<DismissEvent> for RemoteServerProjects {}
 
 impl Render for RemoteServerProjects {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mark_shown_prompt(cx);
+        let width = match self.mode {
+            Mode::Default => rems(48.),
+            _ => rems(34.),
+        };
         div()
             .elevation_3(cx)
-            .w(rems(34.))
+            .w(width)
             .key_context("RemoteServerModal")
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::secondary_confirm))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::select_child))
+            .on_action(cx.listener(Self::select_parent))
+            .on_action(cx.listener(Self::toggle_pane))
+            .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::refresh_listing))
+            .on_action(cx.listener(Self::make_default_folder))
+            .on_action(cx.listener(Self::delete_or_go_up))
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
                 this.focus_handle(cx).focus(window, cx);
             }))
@@ -3153,6 +5408,8 @@ mod create_host_tests {
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
+            // Tests running at once would share one database otherwise.
+            cx.set_global(db::AppDatabase::test_new());
             let state = AppState::test(cx);
             crate::init(cx);
             editor::init(cx);
@@ -3211,5 +5468,453 @@ mod create_host_tests {
 
         assert_eq!(connections[0].projects.len(), 1);
         assert!(connections[new_index.0].projects.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod two_pane_tests {
+    use super::*;
+    use extension::ExtensionHostProxy;
+    use fs::FakeFs;
+    use gpui::{TestAppContext, VisualTestContext};
+    use http_client::BlockedHttpClient;
+    use node_runtime::NodeRuntime;
+    use remote_server::{HeadlessAppState, HeadlessProject};
+    use serde_json::json;
+    use util::path;
+
+    fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
+        cx.update(|cx| {
+            // Tests running at once would share one database otherwise.
+            cx.set_global(db::AppDatabase::test_new());
+            let state = AppState::test(cx);
+            crate::init(cx);
+            editor::init(cx);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+            state
+        })
+    }
+
+    fn set_servers(fs: Arc<dyn Fs>, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            update_settings_file(fs, cx, |settings, _| {
+                settings.remote.ssh_connections = Some(vec![
+                    SshConnection {
+                        host: "devbox".to_string(),
+                        projects_root: Some("~/Dev".to_string()),
+                        projects: BTreeSet::from_iter([
+                            RemoteProject {
+                                paths: vec!["/home/me".to_string()],
+                            },
+                            RemoteProject {
+                                paths: vec!["/home/me/Dev/python/PecoFence/./".to_string()],
+                            },
+                            RemoteProject {
+                                paths: vec!["/home/me/Dev/tmp".to_string()],
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                    SshConnection {
+                        host: "other".to_string(),
+                        projects: BTreeSet::from_iter([RemoteProject {
+                            paths: vec!["/data/work".to_string()],
+                        }]),
+                        ..Default::default()
+                    },
+                ]);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    async fn open_modal(
+        fs: Arc<dyn Fs>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<RemoteServerProjects>, &mut VisualTestContext) {
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let modal = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs.clone(), window, weak, cx)
+            });
+            workspace
+                .active_modal::<RemoteServerProjects>(cx)
+                .expect("the modal is active")
+        });
+        cx.run_until_parked();
+        (modal, cx)
+    }
+
+    fn row_names(modal: &Entity<RemoteServerProjects>, cx: &mut VisualTestContext) -> Vec<String> {
+        modal.read_with(cx, |modal, cx| {
+            modal
+                .rows(cx)
+                .iter()
+                .map(|row| match row {
+                    Row::Section { title, .. } => format!("# {title}"),
+                    Row::Entry(entry) if entry.this_folder => format!("[this] {}", entry.name),
+                    Row::Entry(entry) if entry.detail.is_empty() => entry.name.to_string(),
+                    Row::Entry(entry) => format!("{} ({})", entry.name, entry.detail),
+                    Row::ServerHit { .. } => "[server]".to_string(),
+                    Row::Connect => "[connect]".to_string(),
+                    Row::Status(text) => format!("... {text}"),
+                    Row::Note(text) => format!("- {text}"),
+                    Row::Error(text) => format!("! {text}"),
+                    Row::Prompt(_) => "[prompt]".to_string(),
+                    Row::NewFolder(_) => "[new folder]".to_string(),
+                })
+                .collect()
+        })
+    }
+
+    fn selected_name(modal: &Entity<RemoteServerProjects>, cx: &mut VisualTestContext) -> String {
+        modal.read_with(cx, |modal, cx| match modal.rows(cx).get(modal.selected_row) {
+            Some(Row::Entry(entry)) => entry.name.to_string(),
+            _ => String::new(),
+        })
+    }
+
+    fn set_query(modal: &Entity<RemoteServerProjects>, text: &str, cx: &mut VisualTestContext) {
+        modal.update_in(cx, |modal, window, cx| {
+            modal
+                .query_editor
+                .update(cx, |editor, cx| editor.set_text(text, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn rows_group_saved_projects_around_the_root(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.clone();
+        set_servers(fs.clone(), cx);
+        let (modal, cx) = open_modal(fs, cx).await;
+
+        // The `/./` path was rewritten when the modal opened.
+        let saved_paths = cx.update(|_, cx| {
+            RemoteSettings::get_global(cx)
+                .ssh_connections()
+                .next()
+                .expect("devbox")
+                .projects
+                .iter()
+                .flat_map(|project| project.paths.clone())
+                .collect::<Vec<_>>()
+        });
+        assert!(saved_paths.contains(&"/home/me/Dev/python/PecoFence".to_string()));
+        assert!(!saved_paths.iter().any(|path| path.contains("/./")));
+
+        // Until the home directory is known, every saved project is recent and
+        // the folder list waits for a connection.
+        assert_eq!(
+            row_names(&modal, cx),
+            vec![
+                "# Recent",
+                "PecoFence (/home/me/Dev/python/PecoFence)",
+                "me (/home/me)",
+                "tmp (/home/me/Dev/tmp)",
+                "# Folders",
+                "[connect]",
+            ]
+        );
+
+        modal.update(cx, |modal, cx| {
+            let cache = modal.cache.server_mut("devbox");
+            cache.home = Some("/home/me".to_string());
+            cache.dirs.insert(
+                "/home/me/Dev".to_string(),
+                CachedDir {
+                    folders: vec!["aws".to_string(), "python".to_string(), "tmp".to_string()],
+                    listed_at: 0,
+                },
+            );
+            cx.notify();
+        });
+        assert_eq!(
+            row_names(&modal, cx),
+            vec![
+                "# Recent",
+                "PecoFence (python/PecoFence)",
+                "tmp",
+                "# Folders in ~/Dev",
+                "aws",
+                "python",
+                "# Elsewhere on devbox",
+                "me (/home/me)",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn search_filters_the_shown_folder_before_other_places(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.clone();
+        set_servers(fs.clone(), cx);
+        let (modal, cx) = open_modal(fs, cx).await;
+
+        // Nothing is listed on devbox yet, so only the other server matches.
+        set_query(&modal, "work", cx);
+        assert_eq!(
+            row_names(&modal, cx),
+            vec!["# Saved projects on other servers", "/data/work"]
+        );
+        let server_label = modal.read_with(cx, |modal, cx| match modal.rows(cx).get(1) {
+            Some(Row::Entry(entry)) => entry.server_label.clone(),
+            _ => None,
+        });
+        assert_eq!(server_label.as_deref(), Some("other"));
+
+        modal.update(cx, |modal, cx| {
+            let cache = modal.cache.server_mut("devbox");
+            cache.home = Some("/home/me".to_string());
+            for (dir, folders) in [
+                ("/home/me/Dev", vec!["aws", "python", "tmp"]),
+                ("/home/me/Dev/python", vec!["PecoFence", "next-grammar", "scratch"]),
+            ] {
+                cache.dirs.insert(
+                    dir.to_string(),
+                    CachedDir {
+                        folders: folders.into_iter().map(String::from).collect(),
+                        listed_at: 0,
+                    },
+                );
+            }
+            cx.notify();
+        });
+        set_query(&modal, "py", cx);
+        assert_eq!(row_names(&modal, cx), vec!["# In Dev", "python"]);
+
+        // Folders listed before elsewhere on the server are found too.
+        set_query(&modal, "gram", cx);
+        assert_eq!(
+            row_names(&modal, cx),
+            vec![
+                "# In Dev",
+                "- No folder here matches",
+                "# Elsewhere on devbox",
+                "next-grammar (~/Dev/python)",
+            ]
+        );
+        assert_eq!(selected_name(&modal, cx), "next-grammar");
+
+        // A host match lists the projects of that server.
+        set_query(&modal, "oth", cx);
+        assert_eq!(
+            row_names(&modal, cx),
+            vec![
+                "# In Dev",
+                "- No folder here matches",
+                "# Saved projects on other servers",
+                "/data/work",
+            ]
+        );
+
+        // Escape clears the box before it closes the window.
+        modal.update_in(cx, |modal, window, cx| modal.cancel(&menu::Cancel, window, cx));
+        cx.run_until_parked();
+        assert_eq!(modal.read_with(cx, |modal, cx| modal.query(cx)), "");
+        assert_eq!(row_names(&modal, cx).first().map(String::as_str), Some("# Recent"));
+    }
+
+    #[gpui::test]
+    async fn listing_through_a_connection_fills_the_cache(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        let fs = app_state.fs.clone();
+        set_servers(fs.clone(), cx);
+
+        let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs
+            .insert_tree(
+                path!("/home/me/Dev"),
+                json!({
+                    "aws": {},
+                    "python": { "PecoFence": {}, "scratch": {} },
+                    ".hidden": {},
+                    "notes.txt": "x",
+                }),
+            )
+            .await;
+        server_cx.update(HeadlessProject::init);
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        let _headless = server_cx.new(|cx| {
+            HeadlessProject::new(
+                HeadlessAppState {
+                    session: server_session,
+                    fs: remote_fs.clone(),
+                    http_client: Arc::new(BlockedHttpClient),
+                    node_runtime: NodeRuntime::unavailable(),
+                    languages,
+                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        });
+        drop(connect_guard);
+        let client = RemoteClient::connect_mock(opts, cx).await;
+
+        let (modal, cx) = open_modal(fs, cx).await;
+        let project = cx.update(|_, cx| {
+            Project::remote(
+                client.clone(),
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                true,
+                cx,
+            )
+        });
+        modal.update(cx, |modal, cx| {
+            modal.cache.server_mut("devbox").home = Some("/home/me".to_string());
+            let browser = modal
+                .browsers
+                .entry("devbox".to_string())
+                .or_insert_with(ServerBrowser::new);
+            browser.status = ConnectionStatus::Connected { client, project };
+            modal.list_shown_dir(cx);
+        });
+        cx.run_until_parked();
+
+        let folders = modal.read_with(cx, |modal, _| {
+            modal
+                .cache
+                .server("devbox")
+                .and_then(|cache| cache.dirs.get("/home/me/Dev"))
+                .map(|cached| cached.folders.clone())
+        });
+        assert_eq!(folders, Some(vec!["aws".to_string(), "python".to_string()]));
+        assert_eq!(
+            row_names(&modal, cx),
+            vec![
+                "# Recent",
+                "PecoFence (python/PecoFence)",
+                "tmp",
+                "# Folders in ~/Dev",
+                "aws",
+                "python",
+                "# Elsewhere on devbox",
+                "me (/home/me)",
+            ]
+        );
+
+        modal.update_in(cx, |modal, window, cx| {
+            let rows = modal.rows(cx);
+            modal.selected_row = rows
+                .iter()
+                .position(|row| matches!(row, Row::Entry(entry) if entry.name.as_ref() == "python"))
+                .expect("python row");
+            modal.enter_selected_folder(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            row_names(&modal, cx),
+            vec!["[this] python", "PecoFence", "scratch"]
+        );
+        assert_eq!(selected_name(&modal, cx), "python");
+        let saved_flags = modal.read_with(cx, |modal, cx| {
+            modal
+                .rows(cx)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Entry(entry) => Some(entry.saved.is_some()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(saved_flags, vec![false, true, false]);
+
+        modal.update_in(cx, |modal, window, cx| {
+            assert!(modal.leave_folder(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(selected_name(&modal, cx), "python");
+
+        // Going up from the root shows the folder above it.
+        modal.update_in(cx, |modal, window, cx| {
+            assert!(modal.leave_folder(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(row_names(&modal, cx), vec!["[this] me", "Dev"]);
+        assert_eq!(selected_name(&modal, cx), "Dev");
+
+        // Making home the default clears the setting and shows the start view there.
+        modal.update_in(cx, |modal, window, cx| {
+            modal.make_default_folder(&MakeDefaultFolder, window, cx)
+        });
+        cx.run_until_parked();
+        let root_setting = cx.update(|_, cx| {
+            RemoteSettings::get_global(cx)
+                .ssh_connections()
+                .next()
+                .and_then(|connection| connection.projects_root)
+        });
+        assert_eq!(root_setting, None);
+        assert_eq!(
+            row_names(&modal, cx),
+            vec![
+                "# Recent",
+                "PecoFence (Dev/python/PecoFence)",
+                "me",
+                "tmp (Dev/tmp)",
+                "# Folders in ~",
+                "Dev",
+            ]
+        );
+
+        // A typed path lists that folder, filtered by what follows the last slash.
+        set_query(&modal, "~/Dev/py", cx);
+        assert_eq!(row_names(&modal, cx), vec!["python"]);
+        modal.update_in(cx, |modal, window, cx| modal.toggle_pane(&TogglePane, window, cx));
+        cx.run_until_parked();
+        assert_eq!(modal.read_with(cx, |modal, cx| modal.query(cx)), "~/Dev/python/");
+        assert_eq!(
+            row_names(&modal, cx),
+            vec!["[this] python", "PecoFence", "scratch"]
+        );
+
+        set_query(&modal, "/home/me/Dev/", cx);
+        assert_eq!(row_names(&modal, cx), vec!["[this] Dev", "aws", "python"]);
+        modal.update_in(cx, |modal, window, cx| {
+            modal.delete_or_go_up(&DeleteOrGoUp, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(modal.read_with(cx, |modal, cx| modal.query(cx)), "/home/me/Dev");
+        assert_eq!(row_names(&modal, cx), vec!["Dev"]);
+
+        // With a typed path, Tab only completes it and stays in this pane.
+        set_query(&modal, "/home/me/Dev/", cx);
+        modal.update_in(cx, |modal, window, cx| modal.toggle_pane(&TogglePane, window, cx));
+        cx.run_until_parked();
+        assert!(modal.read_with(cx, |modal, _| modal.pane_focus == PaneFocus::Projects));
+
+        // The Go Up button goes up from the typed path's folder.
+        set_query(&modal, "/home/me/Dev/python/", cx);
+        modal.update_in(cx, |modal, window, cx| {
+            assert!(modal.leave_folder(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(modal.read_with(cx, |modal, cx| modal.query(cx)), "");
+        assert_eq!(
+            row_names(&modal, cx),
+            vec!["[this] Dev", "aws", "python"]
+        );
+        assert_eq!(selected_name(&modal, cx), "python");
+
+        // A typed folder that can't be listed isn't offered to open.
+        set_query(&modal, "/home/me/nope/", cx);
+        let rows = row_names(&modal, cx);
+        assert!(!rows.contains(&"[this] nope".to_string()), "{rows:?}");
+        assert!(rows.iter().any(|row| row.starts_with("! ")), "{rows:?}");
     }
 }

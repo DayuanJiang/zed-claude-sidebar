@@ -266,6 +266,10 @@ pub trait Platform: 'static {
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system resumes from sleep.
     fn on_system_wake(&self, callback: Box<dyn FnMut()>);
+    /// Registers the callback invoked when the computer's network changed and
+    /// is usable, as when Wi-Fi comes back or joins another network. Only
+    /// macOS reports it; elsewhere the callback never runs.
+    fn on_network_change(&self, _callback: Box<dyn FnMut()>) {}
 
     // Mobile platform methods. On mobile the OS owns the application
     // lifecycle: apps are backgrounded, foregrounded, and killed at the
@@ -1720,6 +1724,7 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
+                window.record_input(cx);
                 self.handler
                     .replace_text_in_range(replacement_range, text, window, cx);
             })
@@ -1734,6 +1739,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                window.record_input(cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,

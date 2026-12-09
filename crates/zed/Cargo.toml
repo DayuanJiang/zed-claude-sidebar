@@ -173,6 +173,7 @@ outline.workspace = true
 outline_panel.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
+pdf_viewer.workspace = true
 picker.workspace = true
 profiling.workspace = true
 project.workspace = true
@@ -196,6 +197,7 @@ settings.workspace = true
 settings_profile_selector.workspace = true
 settings_ui.workspace = true
 shellexpand.workspace = true
+claude_sidebar.workspace = true
 sidebar.workspace = true
 smol.workspace = true
 snippet_provider.workspace = true
@@ -235,6 +237,9 @@ zed_env_vars.workspace = true
 zlog.workspace = true
 zlog_settings.workspace = true
 ztracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 etw_tracing.workspace = true

@@ -1,11 +1,12 @@
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
 use crate::{SCOPE_STRING_SEP_CHAR, ScopeRef};
@@ -33,6 +34,10 @@ static ENABLED_SINKS_STDERR: AtomicBool = AtomicBool::new(false);
 static SINK_FILE_SIZE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Maximum size of the log file before it will be rotated, in bytes.
 const SINK_FILE_SIZE_BYTES_MAX: u64 = 1024 * 1024; // 1 MB
+/// How long the logs that rotated out stay next to the log file, as
+/// `<log file name>.<when it was last written>`.
+const ROTATED_LOGS_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const ROTATED_LOG_TIME_FORMAT: &str = "%Y-%m-%dT%H-%M-%S";
 
 pub struct Record<'a> {
     pub scope: ScopeRef<'a>,
@@ -268,9 +273,14 @@ where
     let rotation_error = match (path, path_rotate) {
         (Some(_), None) => Some(anyhow::anyhow!("No rotation log file path configured")),
         (None, _) => Some(anyhow::anyhow!("No log file path configured")),
-        (Some(path), Some(path_rotate)) => fs::copy(path, path_rotate)
-            .err()
-            .map(|err| anyhow::anyhow!(err)),
+        (Some(path), Some(path_rotate)) => {
+            if let Err(err) = keep_rotated_log(path, path_rotate.as_ref()) {
+                eprintln!("Keeping the rotated log file failed: {err}");
+            }
+            fs::copy(path, path_rotate)
+                .err()
+                .map(|err| anyhow::anyhow!(err))
+        }
     };
     if let Some(err) = rotation_error {
         eprintln!("Log file rotation failed. Truncating log file anyways: {err}",);
@@ -283,6 +293,50 @@ where
             .open(path)
     })
     .transpose()
+}
+
+/// Moves the log that rotated out before aside, named after when it was last
+/// written, as the current one is about to replace it, and deletes those
+/// older than [`ROTATED_LOGS_KEPT`]. With one rotated file the log reached
+/// back 6 hours, as a language server's messages filled it (2026-11-16).
+fn keep_rotated_log(path: &Path, path_rotate: &Path) -> io::Result<()> {
+    let (Some(folder), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(());
+    };
+    if let Ok(modified) = fs::metadata(path_rotate).and_then(|metadata| metadata.modified()) {
+        let written = chrono::DateTime::<chrono::Local>::from(modified);
+        let kept = folder.join(format!(
+            "{name}.{}",
+            written.format(ROTATED_LOG_TIME_FORMAT)
+        ));
+        fs::rename(path_rotate, kept)?;
+    }
+    let prefix = format!("{name}.");
+    let now = SystemTime::now();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(written) = file_name
+            .to_str()
+            .and_then(|file_name| file_name.strip_prefix(&prefix))
+        else {
+            continue;
+        };
+        if chrono::NaiveDateTime::parse_from_str(written, ROTATED_LOG_TIME_FORMAT).is_err() {
+            continue;
+        }
+        let modified = entry.metadata()?.modified()?;
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > ROTATED_LOGS_KEPT)
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,6 +376,53 @@ mod tests {
         assert_eq!(log_file_path.metadata().unwrap().len(), 13);
         assert!(!rotation_log_file_path.exists());
         assert_eq!(std::fs::read_to_string(&log_file_path).unwrap(), contents);
+    }
+
+    #[test]
+    fn test_rotated_logs_are_kept_for_a_month() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_file_path = temp_dir.path().join("Zed.log");
+        let rotation_log_file_path = temp_dir.path().join("Zed.log.old");
+        let month_ago = SystemTime::now() - ROTATED_LOGS_KEPT - Duration::from_secs(60);
+        let week_ago = SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60);
+        let expired = temp_dir.path().join("Zed.log.2026-01-01T00-00-00");
+        let recent = temp_dir.path().join("Zed.log.2026-01-02T00-00-00");
+        let other = temp_dir.path().join("Zed.log.notes");
+        for (path, modified) in [
+            (&expired, month_ago),
+            (&recent, week_ago),
+            (&other, month_ago),
+        ] {
+            std::fs::write(path, "kept").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        std::fs::write(&rotation_log_file_path, "before").unwrap();
+        std::fs::write(&log_file_path, "now").unwrap();
+
+        open_or_create_log_file(&log_file_path, Some(&rotation_log_file_path), 2).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&log_file_path).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(&rotation_log_file_path).unwrap(),
+            "now"
+        );
+        assert!(!expired.exists());
+        assert!(recent.exists());
+        assert!(other.exists());
+        let moved_aside: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| std::fs::read_to_string(path).is_ok_and(|text| text == "before"))
+            .collect();
+        assert_eq!(moved_aside.len(), 1, "{moved_aside:?}");
+        let name = moved_aside[0].file_name().unwrap().to_str().unwrap();
+        let written = name.strip_prefix("Zed.log.").unwrap();
+        assert!(chrono::NaiveDateTime::parse_from_str(written, ROTATED_LOG_TIME_FORMAT).is_ok());
     }
 
     /// Regression test, ensuring that if log level values change we are made aware
