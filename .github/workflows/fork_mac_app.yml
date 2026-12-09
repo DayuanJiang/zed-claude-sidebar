@@ -1,0 +1,45 @@
+# Builds the macOS app of this fork from the public source. Started by hand.
+name: fork_mac_app
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bundle_mac_aarch64:
+    runs-on: macos-latest
+    timeout-minutes: 340
+    env:
+      # Builds faster than the release profile's thin LTO with one codegen unit.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_INCREMENTAL: "0"
+      ALLOW_MISSING_LICENSES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show tools
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu hw.memsize
+          xcodebuild -version
+          xcrun metal -v || xcodebuild -downloadComponent MetalToolchain
+          rustup show
+          cmake --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build and bundle
+        run: ./script/bundle-mac -i aarch64-apple-darwin
+      - name: Pack
+        run: |
+          codesign --verify --deep --strict /Applications/Zed.app
+          codesign -dv /Applications/Zed.app 2>&1 | head -8
+          /Applications/Zed.app/Contents/MacOS/cli --version || true
+          ditto -c -k --keepParent /Applications/Zed.app Zed-claude-sidebar-aarch64.zip
+          shasum -a 256 Zed-claude-sidebar-aarch64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zed-claude-sidebar-aarch64
+          path: Zed-claude-sidebar-aarch64.zip
+          compression-level: 0
