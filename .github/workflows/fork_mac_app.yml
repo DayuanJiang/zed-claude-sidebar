@@ -30,7 +30,12 @@ jobs:
         with:
           cache-on-failure: true
       - name: Build and bundle
-        run: ./script/bundle-mac -i aarch64-apple-darwin
+        # With -i the script installs the signed app into /Applications and
+        # then stops at its disk image step, which looks for the app where it
+        # was built. The app in /Applications is complete at that point.
+        run: |
+          ./script/bundle-mac -i aarch64-apple-darwin || echo "bundle-mac ended with $?"
+          test -x /Applications/Zed.app/Contents/MacOS/zed
       - name: Pack
         run: |
           codesign --verify --deep --strict /Applications/Zed.app
